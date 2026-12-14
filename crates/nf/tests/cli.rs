@@ -882,13 +882,26 @@ fn pledge_autostart_args_bytes_denominated() {
 
 #[test]
 fn pledge_uninstall_removed_paths() {
-    // goal #7873 (gap f): uninstall removed[] contains plist AND config paths
+    // goal #7873 (gap f): uninstall removed[] contains platform service file AND config paths
     let t = MockTransport::empty();
     let dir = temp_dir("pledge-uninstall-paths");
-    let plist_dir = dir.join("Library").join("LaunchAgents");
-    let _ = std::fs::create_dir_all(&plist_dir);
-    let plist_path = plist_dir.join("co.nostrface.seeder.plist");
-    std::fs::write(&plist_path, "<plist/>").unwrap();
+    let service_path = if cfg!(target_os = "macos") {
+        let p = dir.join("Library").join("LaunchAgents").join("co.nostrface.seeder.plist");
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        std::fs::write(&p, "<plist/>").unwrap();
+        Some(p)
+    } else if cfg!(target_os = "linux") {
+        let p = dir
+            .join(".config")
+            .join("systemd")
+            .join("user")
+            .join("nostrface-seeder.service");
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        std::fs::write(&p, "[Unit]\n").unwrap();
+        Some(p)
+    } else {
+        None
+    };
     let config_path = dir.join("seeder.json").to_string_lossy().to_string();
     std::fs::write(&config_path, "{}").unwrap();
     let input = nf::pledge::PledgeInput {
@@ -917,10 +930,13 @@ fn pledge_uninstall_removed_paths() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["uninstalled"], true);
     let removed = v["removed"].as_array().expect("removed array");
-    let plist_str = plist_path.to_string_lossy().to_string();
-    assert!(removed.iter().any(|r| r.as_str() == Some(plist_str.as_str())), "plist removed");
+    if let Some(svc) = service_path {
+        let svc_str = svc.to_string_lossy().to_string();
+        assert!(removed.iter().any(|r| r.as_str() == Some(svc_str.as_str())), "service file removed");
+        assert!(!svc.exists());
+    }
     assert!(removed.iter().any(|r| r.as_str() == Some(config_path.as_str())), "config removed");
-    assert!(!plist_path.exists() && !std::path::Path::new(&config_path).exists());
+    assert!(!std::path::Path::new(&config_path).exists());
 
     // empty home + missing config → removed == [] with ok/uninstalled true
     let empty = temp_dir("pledge-uninstall-empty");
