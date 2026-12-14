@@ -24,6 +24,8 @@ pub fn usage() -> String {
     "  nf report <modelId> --type spam|mislabeled|malware|scam|other [--relay ws://a | --relays a,b]",
     "  nf torznab --port 9117 --relay ws://a [--json]   (Torznab indexer at /api)",
     "  nf serve|hf-proxy [--port 8765] [--cache-dir <path>] [--no-p2p] [--no-upstream] [--upstream url] [--relay ws://...]   (local HF_ENDPOINT proxy)",
+    "  nf upgrade [--check] [--force] [--version vX.Y.Z]   (verify SHA-256 & self-update)",
+    "  nf version | --version",
     ]
     .join("\n")
 }

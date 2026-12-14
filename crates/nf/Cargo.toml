@@ -1,6 +1,6 @@
 [package]
 name = "nf"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "nostrface nf CLI — Rust parity of apps/cli (publish/search/info/download/verify/run/seed/seed-hf-cache/cross-seed/pledge/scrape/comment/seed-status/report/torznab/hf-import/import)"
 license = "MIT"

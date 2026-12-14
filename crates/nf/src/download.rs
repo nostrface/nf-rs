@@ -903,6 +903,36 @@ fn probe_range_total(agent: &ureq::Agent, url: &str) -> Option<u64> {
     None
 }
 
+const BITMAP_MAGIC: &[u8; 5] = b"NFCH1";
+const BITMAP_HEADER_LEN: usize = 21; // 5 magic + 8 BE total_size + 8 BE chunk_bytes
+
+fn read_chunk_bitmap(path: &Path, total_size: u64, chunk_bytes: u64, num_chunks: usize) -> Option<Vec<u8>> {
+    let raw = std::fs::read(path).ok()?;
+    // Preferred unified format shared with nf-go: "NFCH1" + u64 BE total + u64 BE chunk + bitmap
+    if raw.len() == BITMAP_HEADER_LEN + num_chunks && &raw[..5] == BITMAP_MAGIC {
+        let got_total = u64::from_be_bytes(raw[5..13].try_into().ok()?);
+        let got_chunk = u64::from_be_bytes(raw[13..21].try_into().ok()?);
+        if got_total == total_size && got_chunk == chunk_bytes {
+            return Some(raw[BITMAP_HEADER_LEN..].to_vec());
+        }
+        return None;
+    }
+    // Backward compatibility with nf-rs v0.1.1 / v0.1.2 raw num_chunks-byte bitmaps
+    if raw.len() == num_chunks {
+        return Some(raw);
+    }
+    None
+}
+
+fn write_chunk_bitmap(path: &Path, total_size: u64, chunk_bytes: u64, bitmap: &[u8]) {
+    let mut out = Vec::with_capacity(BITMAP_HEADER_LEN + bitmap.len());
+    out.extend_from_slice(BITMAP_MAGIC);
+    out.extend_from_slice(&total_size.to_be_bytes());
+    out.extend_from_slice(&chunk_bytes.to_be_bytes());
+    out.extend_from_slice(bitmap);
+    let _ = std::fs::write(path, &out);
+}
+
 fn download_file_http_parallel(
     agent: &ureq::Agent,
     url: &str,
@@ -933,10 +963,8 @@ fn download_file_http_parallel(
     let existing_part_len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let part_matches_size = existing_part_len == total_size;
     let bitmap = if part_matches_size {
-        match std::fs::read(&chunks_path) {
-            Ok(b) if b.len() == num_chunks => b,
-            _ => vec![0u8; num_chunks],
-        }
+        read_chunk_bitmap(&chunks_path, total_size, chunk_bytes, num_chunks)
+            .unwrap_or_else(|| vec![0u8; num_chunks])
     } else if existing_part_len > 0 && existing_part_len < total_size && !chunks_path.exists() {
         let mut bm = vec![0u8; num_chunks];
         let complete = ((existing_part_len / chunk_bytes) as usize).min(num_chunks);
@@ -958,7 +986,7 @@ fn download_file_http_parallel(
         file.set_len(total_size)
             .map_err(|e| format!("set_len {}: {e}", part.display()))?;
     }
-    let _ = std::fs::write(&chunks_path, &bitmap);
+    write_chunk_bitmap(&chunks_path, total_size, chunk_bytes, &bitmap);
 
     let pending: Vec<usize> = bitmap
         .iter()
@@ -1143,7 +1171,7 @@ fn download_file_http_parallel(
 
                     let mut bm = bitmap_state.lock().unwrap();
                     bm[idx] = 1;
-                    let _ = std::fs::write(&chunks_path, &*bm);
+                    write_chunk_bitmap(&chunks_path, total_size, chunk_bytes, &bm);
                 }
             });
         }

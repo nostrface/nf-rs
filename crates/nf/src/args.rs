@@ -14,6 +14,7 @@ pub struct ParsedArgs {
 pub const BOOLEAN_FLAGS: &[&str] = &[
     "json",
     "force",
+    "check",
     "private",
     "resume",
     "dataset",

@@ -65,6 +65,20 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
     }
 
     match cmd.unwrap().as_str() {
+        "version" | "--version" | "-V" => crate::update::run_version(out),
+        "upgrade" | "update" => {
+            let res = crate::update::upgrade(crate::update::UpgradeOptions {
+                current_version: crate::update::VERSION.to_string(),
+                target_version: flag(&args, "version"),
+                force: has_flag(&args, "force"),
+                check_only: has_flag(&args, "check"),
+                exec_path: None,
+                releases_url: None,
+                download_base: None,
+            })?;
+            crate::util::write_json_pretty(out, &res);
+            Ok(0)
+        }
         "publish" => crate::publish::run_publish(&args, transport, out),
         "search" => {
             let query = match args.positional.first() {
