@@ -519,6 +519,7 @@ fn download_engine_none_uses_webseeds_only() {
 
 #[test]
 fn download_parallel_range_chunks_and_cleans_bitmap() {
+    let _env_guard = PARALLEL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 512 KiB payload split into 8 x 64 KiB parallel Range chunks across 4 workers
     use sha2::Digest;
     let payload: Vec<u8> = (0..(512 * 1024))
@@ -565,4 +566,58 @@ fn download_parallel_range_chunks_and_cleans_bitmap() {
     assert_eq!(log.len(), 9, "expected 1 probe + 8 range chunks, got {:?}", log.len());
     assert!(log.iter().any(|(_, r)| r.as_deref() == Some("bytes=0-0")));
     assert!(log.iter().any(|(_, r)| r.as_deref() == Some("bytes=65536-131071")));
+}
+
+static PARALLEL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn download_parallel_migrates_legacy_sequential_part() {
+    let _env_guard = PARALLEL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use sha2::Digest;
+    const CHUNK: usize = 65536;
+    let payload: Vec<u8> = (0..(4 * CHUNK))
+        .map(|i| ((i * 29 + (i >> 6) * 7) & 0xff) as u8)
+        .collect();
+    let expected = hex::encode(sha2::Sha256::digest(&payload));
+    let server = TestServer::start();
+    server
+        .routes
+        .lock()
+        .unwrap()
+        .insert("/legacy.safetensors".into(), payload.clone());
+
+    let dir = std::env::temp_dir().join(format!("nf-parallel-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("legacy.safetensors");
+    // Legacy sequential .part with 2.5 chunks already downloaded (no .part.chunks file).
+    std::fs::write(dir.join("legacy.safetensors.part"), &payload[..(2 * CHUNK + CHUNK / 2)]).unwrap();
+
+    std::env::set_var("NF_WEBSEED_CONNS", "2");
+    std::env::set_var("NF_WEBSEED_CHUNK_BYTES", "65536");
+    std::env::set_var("NF_WEBSEED_MIN_PARALLEL_BYTES", "65536");
+    std::env::set_var("NF_PROGRESS", "0");
+
+    let res = nf::download::download_file_http_sized(
+        &format!("{}/legacy.safetensors", server.base),
+        &dest,
+        &expected,
+        Some(payload.len() as u64),
+    );
+
+    std::env::remove_var("NF_WEBSEED_CONNS");
+    std::env::remove_var("NF_WEBSEED_CHUNK_BYTES");
+    std::env::remove_var("NF_WEBSEED_MIN_PARALLEL_BYTES");
+    std::env::remove_var("NF_PROGRESS");
+
+    let out = res.expect("legacy sequential .part migration must succeed");
+    assert!(out.verified);
+    assert_eq!(out.size, payload.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(!dir.join("legacy.safetensors.part").exists());
+    assert!(!dir.join("legacy.safetensors.part.chunks").exists());
+
+    // 1 probe (bytes=0-0) + ONLY chunks 2 & 3 = 3 requests (chunks 0 & 1 preserved!)
+    let log = server.log.lock().unwrap();
+    assert_eq!(log.len(), 3, "expected 1 probe + 2 remaining chunks, got {log:?}");
 }

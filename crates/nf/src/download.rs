@@ -345,23 +345,29 @@ pub fn run_download(
             results.push(json!({"name": f.name, "status": "no-hash-published"}));
             continue;
         };
-        // peers-first (librqbit disk path): check verified bytes already landed on disk
-        if p2p_disk_mode {
-            if let Some(dest) = safe_join(dir, &f.name) {
-                if let Ok(meta) = std::fs::metadata(&dest) {
-                    if meta.is_file() {
-                        if let Ok(actual) = nf_core::verify::sha256_file(dest.to_string_lossy().as_ref()) {
-                            if actual == expected.to_lowercase() {
-                                results.push(json!({
-                                    "name": f.name,
-                                    "status": "verified",
-                                    "size": meta.len(),
-                                    "expected": expected,
-                                    "url": null,
-                                    "source": "p2p",
-                                }));
-                                continue;
+        // Check verified bytes already on disk (covers both librqbit P2P disk
+        // landing and resuming / re-running under --no-p2p without re-downloading).
+        if let Some(dest) = safe_join(dir, &f.name) {
+            if let Ok(meta) = std::fs::metadata(&dest) {
+                if meta.is_file() {
+                    if let Ok(actual) = nf_core::verify::sha256_file(dest.to_string_lossy().as_ref()) {
+                        if actual == expected.to_lowercase() {
+                            if progress_enabled(meta.len()) {
+                                log_stderr_line(&format!(
+                                    "[nf] cached {} ({} · sha256 ok)",
+                                    f.name,
+                                    fmt_bytes_short(meta.len())
+                                ));
                             }
+                            results.push(json!({
+                                "name": f.name,
+                                "status": "verified",
+                                "size": meta.len(),
+                                "expected": expected,
+                                "url": null,
+                                "source": if p2p_disk_mode { "p2p" } else { "cache" },
+                            }));
+                            continue;
                         }
                     }
                 }
@@ -443,6 +449,12 @@ pub fn run_download(
         if !done {
             match last_tampered {
                 Some((url, size)) => {
+                    if progress_enabled(f.size) {
+                        log_stderr_line(&format!(
+                            "[nf] warn: {} failed SHA-256 on all mirrors (last: {url})",
+                            f.name
+                        ));
+                    }
                     results.push(json!({
                         "name": f.name,
                         "status": "tampered",
@@ -454,6 +466,13 @@ pub fn run_download(
                     warnings.push(format!("webseed mirror {url}: SHA-256 mismatch for {}", f.name));
                 }
                 None => {
+                    if progress_enabled(f.size) {
+                        log_stderr_line(&format!(
+                            "[nf] warn: {} skipped ({})",
+                            f.name,
+                            last_error.as_deref().unwrap_or("no reachable webseed")
+                        ));
+                    }
                     results.push(json!({"name": f.name, "status": "missing", "expected": expected, "error": last_error}));
                 }
             }
@@ -820,6 +839,17 @@ fn build_webseed_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
+/// Agent for single-stream full-file downloads: connect/header timeouts only
+/// (no `timeout_per_call`, which would otherwise kill multi-GiB streams at 180s).
+fn build_streaming_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
 fn write_at_offset(file: &std::sync::Mutex<std::fs::File>, offset: u64, data: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -837,24 +867,40 @@ fn write_at_offset(file: &std::sync::Mutex<std::fs::File>, offset: u64, data: &[
 }
 
 /// Probe `Range: bytes=0-0` to discover total size and confirm byte-range support.
+/// Retries up to 3 times on transient transport / 5xx / 429 errors so a brief
+/// proxy hiccup does not downgrade a multi-GiB shard to single-stream fallback.
 fn probe_range_total(agent: &ureq::Agent, url: &str) -> Option<u64> {
-    let mut req = agent
-        .get(url)
-        .header("Accept", "*/*")
-        .header("Accept-Encoding", "identity")
-        .header("User-Agent", "nostrface-cli/0.2")
-        .header("Range", "bytes=0-0");
-    if is_hf_host(url) {
-        if let Some(tok) = hf_token_from_env() {
-            req = req.header("Authorization", &format!("Bearer {tok}"));
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500 * attempt as u64));
+        }
+        let mut req = agent
+            .get(url)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+            .header("User-Agent", "nostrface-cli/0.2")
+            .header("Range", "bytes=0-0");
+        if is_hf_host(url) {
+            if let Some(tok) = hf_token_from_env() {
+                req = req.header("Authorization", &format!("Bearer {tok}"));
+            }
+        }
+        match req.call() {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if status == 206 {
+                    let cr = resp.headers().get("content-range")?.to_str().ok()?;
+                    return parse_content_range_total(cr);
+                }
+                // Definitive non-Range response (e.g. 200 OK or 4xx): do not retry.
+                if (200..500).contains(&status) && status != 429 {
+                    return None;
+                }
+            }
+            Err(_) => continue,
         }
     }
-    let resp = req.call().ok()?;
-    if resp.status().as_u16() != 206 {
-        return None;
-    }
-    let cr = resp.headers().get("content-range")?.to_str().ok()?;
-    parse_content_range_total(cr)
+    None
 }
 
 fn download_file_http_parallel(
@@ -882,14 +928,22 @@ fn download_file_http_parallel(
         .to_string();
 
     // Load or initialize resumable chunk bitmap + pre-sized `.part` file.
-    let part_matches_size = std::fs::metadata(part)
-        .map(|m| m.len() == total_size)
-        .unwrap_or(false);
-    let mut bitmap = if part_matches_size {
+    // If a legacy sequential `.part` exists (0 < len < total_size, no `.part.chunks`),
+    // preserve all complete contiguous chunks from byte 0 before extending `.part`.
+    let existing_part_len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let part_matches_size = existing_part_len == total_size;
+    let bitmap = if part_matches_size {
         match std::fs::read(&chunks_path) {
             Ok(b) if b.len() == num_chunks => b,
             _ => vec![0u8; num_chunks],
         }
+    } else if existing_part_len > 0 && existing_part_len < total_size && !chunks_path.exists() {
+        let mut bm = vec![0u8; num_chunks];
+        let complete = ((existing_part_len / chunk_bytes) as usize).min(num_chunks);
+        for b in bm.iter_mut().take(complete) {
+            *b = 1;
+        }
+        bm
     } else {
         vec![0u8; num_chunks]
     };
@@ -903,7 +957,6 @@ fn download_file_http_parallel(
     if !part_matches_size {
         file.set_len(total_size)
             .map_err(|e| format!("set_len {}: {e}", part.display()))?;
-        bitmap.fill(0);
     }
     let _ = std::fs::write(&chunks_path, &bitmap);
 
@@ -1189,8 +1242,9 @@ pub fn download_file_http_sized(
         }
     }
 
+    let stream_agent = build_streaming_agent();
     let existing_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    let mut req = agent
+    let mut req = stream_agent
         .get(url)
         .header("Accept", "*/*")
         .header("User-Agent", "nostrface-cli/0.2");
