@@ -64,6 +64,7 @@ fn plain_seeding_status_not_swarm_health() {
             info_hash_hex: "a".repeat(40),
             model_id: "org/model".into(),
             note: None,
+            slices: vec![],
             created_at: Some(1_735_689_600),
         },
         &SK,
@@ -92,7 +93,7 @@ fn latest_swarm_health_picks_newest_per_infohash() {
     let other_ev = create_swarm_health_event(&other, &[5u8; 32]).unwrap();
     let events = vec![newer_ev, old_ev, other_ev];
     let latest = latest_swarm_health(&events, Some(&[nf_core::social::create_seeding_status_event(
-        &nf_core::social::SeedingStatusInput { info_hash_hex: "a".repeat(40), model_id: "x".into(), note: None, created_at: None },
+        &nf_core::social::SeedingStatusInput { info_hash_hex: "a".repeat(40), model_id: "x".into(), note: None, slices: vec![], created_at: None },
         &[5u8; 32],
     ).unwrap().pubkey]));
     assert_eq!(latest.len(), 1);

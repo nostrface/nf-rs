@@ -496,6 +496,7 @@ pub fn run_seed_hf_cache(
                 trackers: trackers_for_publish.clone(),
                 web_seeds: vec![],
                 flat_web_seeds: vec![flat_web_seed],
+                ipfs_cids: vec![],
                 categories: vec![],
                 description: None,
                 seeders: None,

@@ -437,6 +437,18 @@ impl Engine {
         dir: &std::path::Path,
         trackers: Vec<String>,
     ) -> Result<SeedHandle, String> {
+        self.start_seed_rqbit_files(info_hash_hex, torrent_bytes, dir, trackers, None)
+    }
+
+    /// Start a real public-swarm seeding session (full or partial slice via `select_files`).
+    pub fn start_seed_rqbit_files(
+        &self,
+        info_hash_hex: &str,
+        torrent_bytes: Vec<u8>,
+        dir: &std::path::Path,
+        trackers: Vec<String>,
+        select_files: Option<&[String]>,
+    ) -> Result<SeedHandle, String> {
         let eng = {
             let mut guard = self.rqbit.lock().unwrap();
             if let Some(existing) = guard.as_ref() {
@@ -448,7 +460,7 @@ impl Engine {
                 created
             }
         };
-        let rq = eng.seed_torrent(torrent_bytes, dir, trackers)?;
+        let rq = eng.seed_torrent_files(torrent_bytes, dir, trackers, select_files)?;
         let total_size = rq.total_bytes();
         Ok(SeedHandle {
             info_hash_hex: info_hash_hex.to_string(),

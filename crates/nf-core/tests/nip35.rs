@@ -2,7 +2,8 @@
 
 use nf_core::event::{verify_event, Event, EventTemplate};
 use nf_core::nip35::{
-    build_model_tags, create_model_event, detect_formats, parse_model_event, ModelFile, ModelPublishInput, ModelType,
+    build_model_tags, create_model_event, detect_formats, ipfs_gateway_urls, is_valid_ipfs_cid,
+    parse_model_event, ModelFile, ModelPublishInput, ModelType,
 };
 
 const SK: [u8; 32] = [1u8; 32];
@@ -202,4 +203,40 @@ fn dataset_type_roundtrip() {
     let event = create_model_event(&input, &SK).unwrap();
     let parsed = parse_model_event(&event).unwrap();
     assert_eq!(parsed.model_type, ModelType::Dataset);
+}
+
+#[test]
+fn ipfs_cid_validation_tags_and_gateway_urls() {
+    let cid_v1 = "bafybeicmmuhtbhi6jntxg347rukzvlad7clu2w2xdn5pkwdtjnsjinsqva";
+    let cid_v0 = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    assert!(is_valid_ipfs_cid(cid_v1));
+    assert!(is_valid_ipfs_cid(cid_v0));
+    assert!(!is_valid_ipfs_cid("not-a-cid"));
+    assert!(!is_valid_ipfs_cid("QmShort"));
+
+    let mut input = base_input();
+    input.ipfs_cids = vec![cid_v1.into(), cid_v1.into(), cid_v0.into()];
+    let tags = build_model_tags(&input).unwrap();
+    let ipfs_tags: Vec<&str> = tags
+        .iter()
+        .filter(|t| t[0] == "ipfs")
+        .map(|t| t[1].as_str())
+        .collect();
+    assert_eq!(ipfs_tags, vec![cid_v1, cid_v0]);
+
+    let ev = create_model_event(&input, &SK).unwrap();
+    let parsed = parse_model_event(&ev).unwrap();
+    assert_eq!(parsed.ipfs_cids, vec![cid_v1.to_string(), cid_v0.to_string()]);
+
+    let mut bad = base_input();
+    bad.ipfs_cids = vec!["invalid-cid".into()];
+    assert!(build_model_tags(&bad).is_err());
+
+    let urls = ipfs_gateway_urls(cid_v1, Some("weights/my model.gguf"), None);
+    assert_eq!(urls.len(), 3);
+    assert_eq!(
+        urls[0],
+        format!("https://ipfs.orbitor.dev/ipfs/{cid_v1}/weights/my%20model.gguf")
+    );
+    assert!(ipfs_gateway_urls("bad", None, None).is_empty());
 }

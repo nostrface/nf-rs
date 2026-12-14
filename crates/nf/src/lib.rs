@@ -6,6 +6,7 @@ pub mod download;
 pub mod dht;
 pub mod engine;
 pub mod hf_import;
+pub mod hf_proxy;
 pub mod import;
 pub mod pledge;
 pub mod publish;

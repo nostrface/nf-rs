@@ -106,6 +106,8 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     dir,
                     relays: effective,
                     revision: flag(&args, "revision"),
+                    slice: flag(&args, "slice"),
+                    slice_target_bytes: None,
                     authors: trusted_authors(&args),
                     p2p: !has_flag(&args, "no-p2p"),
                     no_default_trackers: has_flag(&args, "no-default-trackers"),
@@ -427,9 +429,9 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
         }
         "import" => {
             let source = args.positional.first().map(|s| s.as_str());
-            if source != Some("openface") && source != Some("pirateface") {
+            if source != Some("openface") && source != Some("pirateface") && source != Some("6529") {
                 return Err(
-                    "import: usage: ow import <openface|pirateface> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec ...]".into(),
+                    "import: usage: nf import <openface|pirateface|6529> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec ...]".into(),
                 );
             }
             let type_flag = flag(&args, "type").or_else(|| {
@@ -515,7 +517,8 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                 && !has_flag_entry(&args, "no-seeding");
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
-            crate::social::run_seed_status(&model_id, &effective, &nsec, seeding, flag(&args, "content").as_deref(), transport, out)
+            let slices = flag_all(&args, "slice");
+            crate::social::run_seed_status(&model_id, &effective, &nsec, seeding, &slices, flag(&args, "content").as_deref(), transport, out)
         }
         "report" => {
             let model_id = match args.positional.first() {
@@ -557,6 +560,48 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             let host = flag(&args, "host").unwrap_or_else(|| "127.0.0.1".to_string());
             crate::torznab::run_torznab(&host, port as u16, &effective, json_mode, transport, out)
         }
+        "serve" | "hf-proxy" => {
+            let port: i64 = flag(&args, "port")
+                .unwrap_or_else(|| crate::hf_proxy::DEFAULT_HF_PROXY_PORT.to_string())
+                .trim()
+                .parse()
+                .map_err(|_| "serve: --port must be an integer 0-65535".to_string())?;
+            if !(0..=65535).contains(&port) {
+                return Err("serve: --port must be an integer 0-65535".into());
+            }
+            let relays = relay_list(&args);
+            let effective = if !relays.is_empty() { relays } else { env_relays() };
+            if effective.is_empty() {
+                return Err("serve: --relay ws://a or --relays a,b is required".into());
+            }
+            let host = flag(&args, "host").unwrap_or_else(|| "127.0.0.1".to_string());
+            let cache_dir = flag(&args, "cache-dir")
+                .or_else(|| flag(&args, "dir"))
+                .map(std::path::PathBuf::from);
+            let upstream_base = flag(&args, "upstream")
+                .unwrap_or_else(|| crate::hf_proxy::DEFAULT_UPSTREAM.to_string());
+            let eng_opts = engine_options(&args)?;
+            let peer_timeout_ms = duration_flag(&args, "peer-timeout")?.unwrap_or(10_000);
+            let stall_timeout_ms = duration_flag(&args, "stall-timeout")?.unwrap_or(30_000);
+            crate::hf_proxy::run_hf_proxy_server(
+                crate::hf_proxy::HfProxyOptions {
+                    host,
+                    port: port as u16,
+                    relays: effective,
+                    cache_dir,
+                    authors: trusted_authors(&args),
+                    p2p: !has_flag(&args, "no-p2p"),
+                    peer_timeout_ms,
+                    stall_timeout_ms,
+                    upstream_fallback: !has_flag(&args, "no-upstream"),
+                    upstream_base,
+                    cache_ttl_ms: 30_000,
+                    engine_options: eng_opts,
+                },
+                transport,
+                out,
+            )
+        }
         _ => {
             let _ = writeln!(io::stderr(), "{}", usage());
             Ok(1)
@@ -570,6 +615,8 @@ pub struct DownloadInput {
     pub dir: String,
     pub relays: Vec<String>,
     pub revision: Option<String>,
+    pub slice: Option<String>,
+    pub slice_target_bytes: Option<u64>,
     pub authors: Vec<String>,
     pub p2p: bool,
     pub no_default_trackers: bool,

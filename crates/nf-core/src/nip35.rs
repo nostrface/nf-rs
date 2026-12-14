@@ -14,6 +14,98 @@ use crate::event::{finalize_event, verify_event, Event, EventTemplate};
 
 pub const MODEL_EVENT_KIND: u32 = 2003;
 
+/// Public IPFS HTTP gateways used as SHA-256-verified fallbacks when P2P + HF are unreachable.
+pub const DEFAULT_IPFS_GATEWAYS: &[&str] = &[
+    "https://ipfs.orbitor.dev/ipfs/",
+    "https://ipfs.filebase.io/ipfs/",
+    "https://dweb.link/ipfs/",
+];
+
+fn is_base58btc(b: u8) -> bool {
+    matches!(
+        b,
+        b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z'
+    )
+}
+
+/// Validate a CIDv0 (`Qm...`, 46 chars Base58BTC) or CIDv1 (`bafy...`, `bafk...`, `k51...`).
+pub fn is_valid_ipfs_cid(raw: &str) -> bool {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("Qm") {
+        return rest.len() == 44 && rest.bytes().all(is_base58btc);
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("bafy")
+        .or_else(|| lower.strip_prefix("bafk"))
+        .or_else(|| lower.strip_prefix("k51"))
+    {
+        return rest.len() >= 20
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    }
+    false
+}
+
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Build flat HTTP gateway URLs for an IPFS directory CID (and optional relative path).
+pub fn ipfs_gateway_urls(
+    cid: &str,
+    rel_path: Option<&str>,
+    gateways: Option<&[&str]>,
+) -> Vec<String> {
+    let clean = cid.trim();
+    if !is_valid_ipfs_cid(clean) {
+        return Vec::new();
+    }
+    let suffix = match rel_path {
+        Some(p) if !p.is_empty() => p
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .map(encode_uri_component)
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ => String::new(),
+    };
+    let gws = gateways.unwrap_or(DEFAULT_IPFS_GATEWAYS);
+    gws.iter()
+        .map(|gw| {
+            let base = if gw.ends_with('/') {
+                (*gw).to_string()
+            } else {
+                format!("{gw}/")
+            };
+            if suffix.is_empty() {
+                format!("{base}{clean}/")
+            } else {
+                format!("{base}{clean}/{suffix}")
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelType {
     Model,
@@ -75,6 +167,8 @@ pub struct ModelPublishInput {
     pub web_seeds: Vec<String>,
     /// flat web seeds (`["webseed", url, "flat"]`), e.g. HF resolve bases
     pub flat_web_seeds: Vec<String>,
+    /// optional IPFS root directory CIDs (`["ipfs", cid]`) for censorship-resistant fallback
+    pub ipfs_cids: Vec<String>,
     pub categories: Vec<String>,
     pub description: Option<String>,
     /// reported swarm stats, optional
@@ -158,6 +252,17 @@ pub fn build_model_tags(input: &ModelPublishInput) -> Result<Vec<Vec<String>>, S
     for ws in &input.flat_web_seeds {
         tags.push(vec!["webseed".into(), ws.clone(), "flat".into()]);
     }
+    let mut seen_ipfs: Vec<String> = Vec::new();
+    for raw_cid in &input.ipfs_cids {
+        let cid = raw_cid.trim();
+        if cid.is_empty() || !is_valid_ipfs_cid(cid) {
+            return Err(format!("buildModelTags: invalid IPFS CID \"{raw_cid}\""));
+        }
+        if !seen_ipfs.iter().any(|c| c == cid) {
+            seen_ipfs.push(cid.to_string());
+            tags.push(vec!["ipfs".into(), cid.to_string()]);
+        }
+    }
     for c in &input.categories {
         tags.push(vec!["category".into(), c.clone()]);
     }
@@ -189,7 +294,7 @@ pub fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedModelFile {
     pub name: String,
     pub size: u64,
@@ -197,7 +302,7 @@ pub struct ParsedModelFile {
     pub pieces_root: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParsedModelEvent {
     pub event: Event,
     pub title: String,
@@ -223,6 +328,8 @@ pub struct ParsedModelEvent {
     pub web_seeds: Vec<String>,
     /// web seeds with their URL semantics
     pub web_seed_entries: Vec<WebSeed>,
+    /// optional IPFS root directory CIDs from `["ipfs", "<cid>"]` tags
+    pub ipfs_cids: Vec<String>,
     pub categories: Vec<String>,
     pub description: String,
 }
@@ -328,6 +435,15 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
             }
         }
     }
+    let mut ipfs_cids: Vec<String> = Vec::new();
+    for t in by_tag("ipfs") {
+        if let Some(s) = t.get(1) {
+            let cid = s.trim();
+            if !cid.is_empty() && is_valid_ipfs_cid(cid) && !ipfs_cids.iter().any(|c| c == cid) {
+                ipfs_cids.push(cid.to_string());
+            }
+        }
+    }
 
     Some(ParsedModelEvent {
         event: event.clone(),
@@ -348,6 +464,7 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
         files,
         web_seeds: web_seed_entries.iter().map(|w| w.url.clone()).collect(),
         web_seed_entries,
+        ipfs_cids,
         categories: by_tag("category")
             .iter()
             .filter_map(|t| t.get(1))

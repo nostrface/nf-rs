@@ -44,6 +44,7 @@ fn search_hit_json(parsed: &nf_core::nip35::ParsedModelEvent) -> Value {
         "infoHashV2": parsed.info_hash_v2,
         "files": files,
         "webSeeds": parsed.web_seeds,
+        "ipfsCids": parsed.ipfs_cids,
         "pubkey": parsed.event.pubkey,
         "created_at": parsed.event.created_at,
     })
@@ -188,5 +189,6 @@ pub fn parsed_event_json(parsed: &nf_core::nip35::ParsedModelEvent) -> Value {
         "files": files_json,
         "web_seed": web_seed,
         "web_seed_flat": web_seed_flat,
+        "ipfs_cids": parsed.ipfs_cids,
     })
 }

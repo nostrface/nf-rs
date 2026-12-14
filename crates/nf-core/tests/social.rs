@@ -58,6 +58,7 @@ fn seeding_status_roundtrip() {
         info_hash_hex: "a".repeat(40),
         model_id: "org/model".into(),
         note: Some("nf 0.1".into()),
+        slices: vec!["s00".into(), "S3".into(), "3".into()],
         created_at: Some(1_735_689_600),
     };
     let ev = create_seeding_status_event(&input, &SK).unwrap();
@@ -66,6 +67,7 @@ fn seeding_status_roundtrip() {
     assert_eq!(parsed.info_hash_hex, "a".repeat(40));
     assert_eq!(parsed.model_id, "org/model");
     assert_eq!(parsed.note, "nf 0.1");
+    assert_eq!(parsed.slices, vec!["s00".to_string(), "s03".to_string()]);
 
     // tampered → rejected
     let mut bad = ev.clone();
@@ -140,7 +142,7 @@ fn classify_trust_levels() {
 #[test]
 fn wrong_signature_key_rejected() {
     let ev = create_seeding_status_event(
-        &SeedingStatusInput { info_hash_hex: "a".repeat(40), model_id: "org/model".into(), note: None, created_at: None },
+        &SeedingStatusInput { info_hash_hex: "a".repeat(40), model_id: "org/model".into(), note: None, slices: vec![], created_at: None },
         &OTHER_SK,
     )
     .unwrap();

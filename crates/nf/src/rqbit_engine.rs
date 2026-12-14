@@ -118,6 +118,38 @@ fn to_nonzero_u32(v: Option<u64>) -> Option<NonZeroU32> {
     NonZeroU32::new(clamped)
 }
 
+/// Escape regex metacharacters for exact file-path matching in `librqbit`'s `only_files_regex`.
+fn escape_regex_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '/' => out.push_str("[/\\\\]"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Build an anchored `only_files_regex` matching exactly the given relative file paths.
+pub fn build_exact_files_regex(files: &[String]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = files
+        .iter()
+        .map(|f| escape_regex_literal(f.trim_start_matches('/')))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("^(?:{})$", parts.join("|")))
+}
+
 impl RqbitEngine {
     pub fn new(default_dir: PathBuf, opts: RqbitEngineOptions) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&default_dir);
@@ -194,6 +226,19 @@ impl RqbitEngine {
         dir: &Path,
         trackers: Vec<String>,
     ) -> Result<RqbitSeedHandle, String> {
+        self.seed_torrent_files(torrent_bytes, dir, trackers, None)
+    }
+
+    /// Verify local data under `dir` against `torrent_bytes` (optionally limited to
+    /// `select_files` for BEP-47/52 partial slice seeding via `AddTorrentOptions::only_files_regex`)
+    /// and begin announcing & serving pieces.
+    pub fn seed_torrent_files(
+        &self,
+        torrent_bytes: Vec<u8>,
+        dir: &Path,
+        trackers: Vec<String>,
+        select_files: Option<&[String]>,
+    ) -> Result<RqbitSeedHandle, String> {
         let out_str = dir
             .to_str()
             .ok_or_else(|| format!("non-utf8 seed dir: {}", dir.display()))?
@@ -204,6 +249,7 @@ impl RqbitEngine {
         } else {
             Some(trackers)
         };
+        let only_files_regex = select_files.and_then(build_exact_files_regex);
 
         let handle = self
             .rt
@@ -216,6 +262,7 @@ impl RqbitEngine {
                             overwrite: true,
                             output_folder: Some(out_str),
                             trackers: trackers_opt,
+                            only_files_regex,
                             peer_limit,
                             ..Default::default()
                         }),
@@ -234,7 +281,7 @@ impl RqbitEngine {
                         TorrentStatsState::Initializing { .. } => {}
                         TorrentStatsState::Live => {
                             if !st.finished {
-                                return Err("librqbit seed: local files did not pass full piece verification".into());
+                                return Err("librqbit seed: local files did not pass piece verification".into());
                             }
                             break;
                         }
@@ -276,6 +323,31 @@ impl RqbitEngine {
         metadata_timeout: Duration,
         stall_timeout: Duration,
     ) -> Result<RqbitFetchOutcome, String> {
+        self.fetch_torrent_files(
+            source,
+            dir,
+            trackers,
+            initial_peers,
+            None,
+            metadata_timeout,
+            stall_timeout,
+        )
+    }
+
+    /// Download a magnet or `.torrent` straight into `dir`, optionally selecting
+    /// only specific files (BEP-47/52 slice or single-file proxy fetch) via
+    /// `AddTorrentOptions::only_files_regex`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_torrent_files(
+        &self,
+        source: RqbitSource,
+        dir: &Path,
+        trackers: Vec<String>,
+        initial_peers: Vec<SocketAddr>,
+        select_files: Option<&[String]>,
+        metadata_timeout: Duration,
+        stall_timeout: Duration,
+    ) -> Result<RqbitFetchOutcome, String> {
         let _ = std::fs::create_dir_all(dir);
         let out_str = dir
             .to_str()
@@ -295,6 +367,7 @@ impl RqbitEngine {
         } else {
             Some(initial_peers)
         };
+        let only_files_regex = select_files.and_then(build_exact_files_regex);
         let peer_limit = self.max_conns;
 
         self.rt.block_on(async {
@@ -305,6 +378,7 @@ impl RqbitEngine {
                     output_folder: Some(out_str),
                     trackers: trackers_opt,
                     initial_peers: peers_opt,
+                    only_files_regex,
                     peer_limit,
                     ..Default::default()
                 }),

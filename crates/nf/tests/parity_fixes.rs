@@ -114,6 +114,7 @@ fn make_model_event_with_content(
         trackers: vec![],
         web_seeds: vec!["https://example.com/seed/".into()],
         flat_web_seeds: vec![],
+        ipfs_cids: vec![],
         categories: vec!["openface".into()],
         description: Some("parity test".into()),
         seeders,

@@ -95,15 +95,28 @@ pub fn run_seed_status(
     relays: &[String],
     nsec: &str,
     seeding: bool,
+    slices: &[String],
     content: Option<&str>,
     transport: &dyn RelayTransport,
     out: &mut dyn Write,
 ) -> Res<i32> {
     let parsed = resolve_model_event(model_id, relays, transport)?;
     let secret = decode_secret_key(nsec).map_err(|e| format!("seed-status: {e}"))?;
+    let mut norm_slices: Vec<String> = Vec::new();
+    for raw in slices {
+        if let Some(norm) = nf_core::slices::normalize_slice_id(raw) {
+            if !norm_slices.iter().any(|s| s == &norm) {
+                norm_slices.push(norm);
+            }
+        }
+    }
     let note = content.map(|s| s.to_string()).unwrap_or_else(|| {
         if seeding {
-            "seeding".to_string()
+            if !norm_slices.is_empty() {
+                format!("seeding slices {}", norm_slices.join(","))
+            } else {
+                "seeding".to_string()
+            }
         } else {
             "stopped".to_string()
         }
@@ -113,6 +126,7 @@ pub fn run_seed_status(
             info_hash_hex: parsed.info_hash_hex.clone(),
             model_id: model_id.to_string(),
             note: Some(note),
+            slices: norm_slices,
             created_at: None,
         },
         &secret,

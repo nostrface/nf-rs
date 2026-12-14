@@ -156,6 +156,7 @@ fn cache_fixture(name: &str, revision: &str, size: usize) -> CacheFixture {
         trackers: vec![],
         web_seeds: vec![],
         flat_web_seeds: vec![],
+        ipfs_cids: vec![],
         categories: vec!["openface".into()],
         description: Some("test model".into()),
         seeders: None,

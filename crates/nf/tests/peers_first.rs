@@ -96,6 +96,7 @@ fn make_event(
             .collect(),
         web_seeds,
         flat_web_seeds,
+        ipfs_cids: vec![],
         categories: vec![],
         description: Some("test model".into()),
         seeders: None,

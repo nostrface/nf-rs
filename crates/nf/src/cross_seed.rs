@@ -13,9 +13,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -226,12 +225,60 @@ pub struct LocalMatchedFile {
     pub source: String,
 }
 
-#[derive(Default)]
-struct ScanSummary {
-    files_visited: u64,
-    files_size_matched: u64,
-    files_hashed: u64,
-    ollama_fast_matches: u64,
+#[derive(Debug, Default, Clone)]
+pub struct ScanSummary {
+    pub files_visited: u64,
+    pub files_size_matched: u64,
+    pub files_hashed: u64,
+    pub ollama_fast_matches: u64,
+}
+
+fn file_inode_key(meta: &std::fs::Metadata, target: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = target;
+        format!("{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        target.to_string_lossy().to_string()
+    }
+}
+
+fn file_hash_cache_key(meta: &std::fs::Metadata, target: &Path) -> String {
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i128)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = target;
+        format!("{}:{}:{}:{}", meta.dev(), meta.ino(), meta.len(), mtime_ms)
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{}:{}:{}", target.to_string_lossy(), meta.len(), mtime_ms)
+    }
+}
+
+fn create_file_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(src, dst).or_else(|_| std::fs::hard_link(src, dst))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::hard_link(src, dst)
+    }
 }
 
 /// normalizeAuthorKey (cross-seed.ts:166-173): npub1... -> lowercase hex.
@@ -336,10 +383,13 @@ fn filter_eligible_events(
 /// scanLocalStores (cross-seed.ts:302-368): skip SKIP_DIRS/SKIP_SUFFIXES,
 /// dedupe physical blobs by (dev, ino), realpath-resolve symlinks, Ollama
 /// fast match only via the sha256 filename regex, skip re-hash when every
-/// needed hash for that size is already found.
-fn scan_local_stores(
+/// needed hash for that size is already found, and consult `hash_cache`
+/// keyed by `(dev, ino, size, mtime_ms)` so watch/daemon rescans never
+/// re-hash unchanged files.
+pub fn scan_local_stores_with_cache(
     roots: &[ScanRoot],
     eligible: &[nf_core::nip35::ParsedModelEvent],
+    mut hash_cache: Option<&mut HashMap<String, String>>,
 ) -> (HashMap<String, LocalMatchedFile>, ScanSummary) {
     // size -> needed sha256 hashes
     let mut size_map: HashMap<u64, HashSet<String>> = HashMap::new();
@@ -357,7 +407,7 @@ fn scan_local_stores(
     let mut by_hash: HashMap<String, LocalMatchedFile> = HashMap::new();
     let mut summary = ScanSummary::default();
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut visited_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut visited_inodes: HashSet<String> = HashSet::new();
 
     for root in roots {
         let root_path = Path::new(&root.dir);
@@ -369,6 +419,7 @@ fn scan_local_stores(
             &mut summary,
             &mut visited_dirs,
             &mut visited_inodes,
+            hash_cache.as_deref_mut(),
         );
     }
     (by_hash, summary)
@@ -382,7 +433,8 @@ fn walk_root(
     by_hash: &mut HashMap<String, LocalMatchedFile>,
     summary: &mut ScanSummary,
     visited_dirs: &mut HashSet<PathBuf>,
-    visited_inodes: &mut HashSet<(u64, u64)>,
+    visited_inodes: &mut HashSet<String>,
+    mut hash_cache: Option<&mut HashMap<String, String>>,
 ) {
     let real = match std::fs::canonicalize(root) {
         Ok(r) => r,
@@ -413,6 +465,7 @@ fn walk_root(
                 summary,
                 visited_dirs,
                 visited_inodes,
+                hash_cache.as_deref_mut(),
             );
             continue;
         }
@@ -426,13 +479,13 @@ fn walk_root(
         let Some(want) = size_map.get(&meta.len()) else {
             continue;
         };
+        let target = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
         // dedupe physical blobs by (dev, ino)
-        let inode = (meta.dev(), meta.ino());
+        let inode = file_inode_key(&meta, &target);
         if !visited_inodes.insert(inode) {
             continue;
         }
         summary.files_size_matched += 1;
-        let target = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
 
         // Ollama fast match ONLY via the sha256 filename regex
         if let Some(h) = ollama_blob_hash(&name) {
@@ -456,11 +509,23 @@ fn walk_root(
             continue;
         }
 
-        let digest = match sha256_file(&target) {
-            Ok(d) => d,
-            Err(_) => continue,
+        let cache_key = file_hash_cache_key(&meta, &target);
+        let cached = hash_cache
+            .as_deref()
+            .and_then(|c| c.get(&cache_key).cloned());
+        let digest = match cached {
+            Some(d) => d,
+            None => match sha256_file(&target) {
+                Ok(d) => {
+                    if let Some(cache) = hash_cache.as_deref_mut() {
+                        cache.insert(cache_key, d.clone());
+                    }
+                    summary.files_hashed += 1;
+                    d
+                }
+                Err(_) => continue,
+            },
         };
-        summary.files_hashed += 1;
         if want.contains(&digest) && !by_hash.contains_key(&digest) {
             by_hash.insert(
                 digest.clone(),
@@ -558,7 +623,7 @@ fn stage_symlinks(
             }
             Err(_) => {}
         }
-        std::os::unix::fs::symlink(&local.abs_path, &link_path)
+        create_file_symlink(&local.abs_path, &link_path)
             .map_err(|e| format!("cross-seed: symlink {}: {e}", link_path.display()))?;
     }
     Ok(swarm_dir)
@@ -703,17 +768,45 @@ struct ReadyToSeed {
     // to silence the dead-field warning without changing behavior.
     _torrent: Vec<u8>,
     trackers: Vec<String>,
+    fingerprint: String,
+}
+
+/// Stable fingerprint of a swarm's matched local files (`name:absPath:size|...`)
+/// matching `apps/cli/src/cross-seed.ts` `fingerprintFor()`.
+pub fn swarm_fingerprint(
+    parsed: &nf_core::nip35::ParsedModelEvent,
+    by_hash: &HashMap<String, LocalMatchedFile>,
+) -> String {
+    parsed
+        .files
+        .iter()
+        .map(|f| {
+            let local = f
+                .sha256
+                .as_ref()
+                .and_then(|h| by_hash.get(&h.to_lowercase()));
+            let abs = local
+                .map(|l| l.abs_path.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let sz = local.map(|l| l.size).unwrap_or(0);
+            format!("{}:{abs}:{sz}", f.name)
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// One scan pass (scanOnce in cross-seed.ts:600-637): query events, filter,
 /// scan local stores, match complete swarms, stage symlinks and resolve the
 /// torrent bytes for non-dry runs.
+#[allow(clippy::too_many_arguments)]
 fn scan_once(
     input: &CrossSeedInput,
     roots: &[ScanRoot],
     transport: &dyn RelayTransport,
     staging_root: &Path,
     active: &HashSet<String>,
+    file_hash_cache: &mut HashMap<String, String>,
+    failed_swarm_fingerprints: &mut HashMap<String, String>,
 ) -> Res<(Value, Vec<Value>, Vec<ReadyToSeed>)> {
     let events = query_model_events(transport, &input.relays, json!({}), 30_000)?;
     let eligible = filter_eligible_events(events, input.model_type.as_deref(), input.filter.as_deref(), &input.authors)
@@ -721,7 +814,7 @@ fn scan_once(
         .filter(|e| !active.contains(&e.info_hash_hex.to_lowercase()))
         .collect::<Vec<_>>();
 
-    let (by_hash, summary) = scan_local_stores(roots, &eligible);
+    let (by_hash, summary) = scan_local_stores_with_cache(roots, &eligible, Some(file_hash_cache));
     let unique_hashes = by_hash.len() as u64;
     let matched = match_complete_swarms(&eligible, &by_hash, input.limit);
 
@@ -731,6 +824,11 @@ fn scan_once(
 
     for (idx, sources) in matched {
         let parsed = &eligible[idx];
+        let hash_key = parsed.info_hash_hex.to_lowercase();
+        let fp = swarm_fingerprint(parsed, &by_hash);
+        if failed_swarm_fingerprints.get(&hash_key).map(|s| s.as_str()) == Some(fp.as_str()) {
+            continue;
+        }
         if input.dry_run {
             results.push(result_json(parsed, &sources, None, "would-seed", None));
             continue;
@@ -739,6 +837,7 @@ fn scan_once(
         let swarm_dir = match stage_symlinks(staging_root, parsed, &by_hash) {
             Ok(d) => d,
             Err(e) => {
+                failed_swarm_fingerprints.insert(hash_key, fp);
                 results.push(result_json(parsed, &sources, None, "error", Some(&e)));
                 continue;
             }
@@ -753,16 +852,18 @@ fn scan_once(
                     t.torrent
                 }
                 Ok(_) => {
+                    failed_swarm_fingerprints.insert(hash_key, fp);
                     results.push(result_json(
                         parsed,
                         &sources,
                         Some(&swarm_dir),
                         "mismatch",
-                        Some("rebuilt torrent infohash did not match event (non-default piece length or torrent name"),
+                        Some("rebuilt torrent infohash did not match event (non-default piece length or torrent name)"),
                     ));
                     continue;
                 }
                 Err(e) => {
+                    failed_swarm_fingerprints.insert(hash_key, fp);
                     results.push(result_json(parsed, &sources, Some(&swarm_dir), "error", Some(&e)));
                     continue;
                 }
@@ -781,6 +882,7 @@ fn scan_once(
             staging_dir: swarm_dir,
             _torrent: torrent,
             trackers,
+            fingerprint: fp,
         });
     }
     Ok((scan_json, results, ready))
@@ -805,12 +907,14 @@ fn set_result_error(results: &mut [Value], info_hash_hex: &str, reason: &str) {
 /// event's sha256 tag (parity of session.complete — "missing/corrupt pieces"
 /// error) and start the disk-based seeding session under the engine-wide
 /// aggregate throttle.
+#[allow(clippy::too_many_arguments)]
 fn start_batch(
     engine: &Engine,
     sessions: &mut Vec<crate::engine::SeedHandle>,
     ready: Vec<ReadyToSeed>,
     results: &mut [Value],
     active: &mut HashSet<String>,
+    failed_swarm_fingerprints: &mut HashMap<String, String>,
     relays: &[String],
 ) -> usize {
     let mut added = 0usize;
@@ -833,6 +937,7 @@ fn start_batch(
             }
         }
         if missing > 0 {
+            failed_swarm_fingerprints.insert(key.clone(), item.fingerprint);
             set_result_error(
                 results,
                 &key,
@@ -888,7 +993,10 @@ fn start_batch(
                 sessions.push(h);
                 added += 1;
             }
-            Err(e) => set_result_error(results, &key, &e),
+            Err(e) => {
+                failed_swarm_fingerprints.insert(key.clone(), item.fingerprint);
+                set_result_error(results, &key, &e);
+            }
         }
     }
     added
@@ -910,6 +1018,10 @@ pub struct CrossSeedSession {
     sessions: Vec<crate::engine::SeedHandle>,
     results: Vec<Value>,
     active: HashSet<String>,
+    /// Persistent stat-keyed `(dev, ino, size, mtime_ms)` SHA-256 cache across watch rescans.
+    file_hash_cache: HashMap<String, String>,
+    /// Memoized permanently-mismatched/failing swarm fingerprints across watch rescans.
+    failed_swarm_fingerprints: HashMap<String, String>,
     next_rescan: Option<Instant>,
     pending_rescan: bool,
     /// true when `cross_seed_launch` already emitted its JSON and there is
@@ -954,6 +1066,8 @@ impl CrossSeedSession {
         let mut sessions = std::mem::take(&mut self.sessions);
         let mut results = std::mem::take(&mut self.results);
         let mut active = std::mem::take(&mut self.active);
+        let mut file_hash_cache = std::mem::take(&mut self.file_hash_cache);
+        let mut failed_swarm_fingerprints = std::mem::take(&mut self.failed_swarm_fingerprints);
         let started = self.started;
 
         loop {
@@ -975,10 +1089,24 @@ impl CrossSeedSession {
             if resscan_now {
                 // pledge adoption: rescan + adopt right now (pledge.ts:756-760)
                 let interval = self.input.watch_interval_ms.unwrap_or(0);
-                if let Ok((_, next_results, next_ready)) =
-                    scan_once(&self.input, &self.roots, transport, &self.staging_root, &active)
-                {
-                    let added = start_batch(&engine, &mut sessions, next_ready, &mut results, &mut active, &self.input.relays);
+                if let Ok((_, mut next_results, next_ready)) = scan_once(
+                    &self.input,
+                    &self.roots,
+                    transport,
+                    &self.staging_root,
+                    &active,
+                    &mut file_hash_cache,
+                    &mut failed_swarm_fingerprints,
+                ) {
+                    let added = start_batch(
+                        &engine,
+                        &mut sessions,
+                        next_ready,
+                        &mut next_results,
+                        &mut active,
+                        &mut failed_swarm_fingerprints,
+                        &self.input.relays,
+                    );
                     if added > 0 {
                         write_json_compact(
                             out,
@@ -998,10 +1126,24 @@ impl CrossSeedSession {
                 if Instant::now() >= next {
                     let interval = self.input.watch_interval_ms.unwrap_or(0);
                     self.next_rescan = Some(Instant::now() + Duration::from_millis(interval));
-                    if let Ok((_, next_results, next_ready)) =
-                        scan_once(&self.input, &self.roots, transport, &self.staging_root, &active)
-                    {
-                        let added = start_batch(&engine, &mut sessions, next_ready, &mut results, &mut active, &self.input.relays);
+                    if let Ok((_, mut next_results, next_ready)) = scan_once(
+                        &self.input,
+                        &self.roots,
+                        transport,
+                        &self.staging_root,
+                        &active,
+                        &mut file_hash_cache,
+                        &mut failed_swarm_fingerprints,
+                    ) {
+                        let added = start_batch(
+                            &engine,
+                            &mut sessions,
+                            next_ready,
+                            &mut next_results,
+                            &mut active,
+                            &mut failed_swarm_fingerprints,
+                            &self.input.relays,
+                        );
                         if added > 0 {
                             write_json_compact(
                                 out,
@@ -1019,6 +1161,9 @@ impl CrossSeedSession {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        let _ = &mut results;
+        self.file_hash_cache = file_hash_cache;
+        self.failed_swarm_fingerprints = failed_swarm_fingerprints;
 
         let swarms = sessions.len();
         let mut total_uploaded = 0u64;
@@ -1082,6 +1227,8 @@ pub fn cross_seed_launch(
             sessions: Vec::new(),
             results: Vec::new(),
             active: HashSet::new(),
+            file_hash_cache: HashMap::new(),
+            failed_swarm_fingerprints: HashMap::new(),
             next_rescan: None,
             pending_rescan: false,
             done: true,
@@ -1090,7 +1237,17 @@ pub fn cross_seed_launch(
     }
 
     let mut active: HashSet<String> = HashSet::new();
-    let (scan_json, mut results, ready) = scan_once(input, &roots, transport, &staging_root, &active)?;
+    let mut file_hash_cache: HashMap<String, String> = HashMap::new();
+    let mut failed_swarm_fingerprints: HashMap<String, String> = HashMap::new();
+    let (scan_json, mut results, ready) = scan_once(
+        input,
+        &roots,
+        transport,
+        &staging_root,
+        &active,
+        &mut file_hash_cache,
+        &mut failed_swarm_fingerprints,
+    )?;
 
     if input.dry_run || (ready.is_empty() && input.watch_interval_ms.is_none()) {
         write_json_pretty(
@@ -1114,6 +1271,8 @@ pub fn cross_seed_launch(
             sessions: Vec::new(),
             results,
             active,
+            file_hash_cache,
+            failed_swarm_fingerprints,
             next_rescan: None,
             pending_rescan: false,
             done: true,
@@ -1143,6 +1302,8 @@ pub fn cross_seed_launch(
                 sessions: Vec::new(),
                 results,
                 active,
+                file_hash_cache,
+                failed_swarm_fingerprints,
                 next_rescan: None,
                 pending_rescan: false,
                 done: true,
@@ -1153,7 +1314,15 @@ pub fn cross_seed_launch(
 
     let mut sessions: Vec<crate::engine::SeedHandle> = Vec::new();
     let had_trackers = ready.iter().any(|r| !r.trackers.is_empty());
-    start_batch(&engine, &mut sessions, ready, &mut results, &mut active, &input.relays);
+    start_batch(
+        &engine,
+        &mut sessions,
+        ready,
+        &mut results,
+        &mut active,
+        &mut failed_swarm_fingerprints,
+        &input.relays,
+    );
 
     // transports: parity of webtorrent.ts:108-114
     let mut transports = vec!["tcp".to_string()];
@@ -1189,6 +1358,8 @@ pub fn cross_seed_launch(
             sessions,
             results,
             active,
+            file_hash_cache,
+            failed_swarm_fingerprints,
             next_rescan: None,
             pending_rescan: false,
             done: true,
@@ -1208,6 +1379,8 @@ pub fn cross_seed_launch(
         sessions,
         results,
         active,
+        file_hash_cache,
+        failed_swarm_fingerprints,
         next_rescan,
         pending_rescan: false,
         done: false,

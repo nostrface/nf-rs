@@ -293,6 +293,7 @@ pub fn run_publish(
             .collect(),
         web_seeds: web_seeds.clone(),
         flat_web_seeds,
+        ipfs_cids: crate::args::flag_all(args, "ipfs"),
         categories: crate::args::flag_all(args, "category"),
         description: crate::args::flag(args, "description"),
         seeders: crate::args::flag(args, "seeders").and_then(|s| s.parse::<i64>().ok()),

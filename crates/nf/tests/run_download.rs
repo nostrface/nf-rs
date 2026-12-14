@@ -97,6 +97,7 @@ fn make_model_event(
         trackers: vec![],
         web_seeds,
         flat_web_seeds: vec![],
+        ipfs_cids: vec![],
         categories: vec![],
         description: None,
         seeders: None,

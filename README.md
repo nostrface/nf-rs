@@ -16,9 +16,13 @@ cargo test --workspace
 - **Real TLS Relay Pool & Streaming HTTPS (`rustls` + `tungstenite` + `ureq`):**
   - Connects natively to `ws://` and `wss://` Nostr relays (`wss://relay.nostrface.co`, `wss://relay2.nostrface.co`).
   - Constant-RAM (64 KiB buffer) streaming `https://` WebSeed downloads with `Range` resume, `HF_TOKEN` auth on Hugging Face hosts, and SHA-256 verification before atomic rename.
-- **Full Packing & Cross-Seeding Parity (`crates/nf-core`, `crates/nf`):**
+- **Full Packing, Slices, IPFS & Cross-Seeding Parity (`crates/nf-core`, `crates/nf`):**
   - BEP-52 hybrid v1+v2 torrents (verified byte-for-byte against libtorrent 2.1.3 golden fixtures), PirateFace `PACKING_SPEC.md` v1 indexed `.pad/<n>-<len>` + ladder + 1-file multi-file, and OpenAgents (`~/.openagents/models`) store discovery alongside HF, Ollama, LM Studio, and ModelScope.
-  - Full command surface: `pull`, `seed`, `cross-seed`, `pledge`, `publish`, `search`, `info`, `verify`, `scrape`, `run`, `hf-import`, `import`, `comment`, `seed-status`, `report`, `torznab`.
+  - **BEP-47/52 Slice Seeding (`--slice s00`):** Deterministic ~8 GiB piece-aligned slice partitioning (`crates/nf-core/src/slices.rs`) with selective slice downloads/partial seeding (`nf pull <org/name> --slice s00 [--seed]`) and `kind:2005` slice announcements (`nf seed-status <org/name> --slice s00`).
+  - **IPFS Censorship-Resistant Fallback & `6529` Enrichment:** Emit/parse `["ipfs", "<cid>"]` tags (`nf publish --ipfs <cid>`), SHA-256-verified IPFS gateway fallback after WebSeeds during `pull`/`download`, and `nf import 6529` enrichment matching exact `repo+revision` or full weight-shard SHA-256s.
+  - **Local `HF_ENDPOINT` Proxy (`nf serve` / `nf hf-proxy`):** Drop-in Hugging Face Hub proxy on `127.0.0.1:8765` (`export HF_ENDPOINT=http://127.0.0.1:8765`) serving models & datasets via P2P/WebSeed/IPFS with strict SHA-256 verification, local caching, HTTP `206 Range` support, and optional upstream fallback (`--no-upstream`).
+  - **Watch-Rescan Caching (`cross-seed --daemon` / `--watch`):** Stat-keyed `(dev, ino, size, mtime)` SHA-256 cache and failed-swarm fingerprint memoization avoid re-hashing unchanged files or re-verifying mismatched swarms on periodic rescans.
+  - Full command surface: `pull`, `seed`, `cross-seed`, `pledge`, `publish`, `search`, `info`, `verify`, `scrape`, `run`, `hf-import`, `import` (`openface|pirateface|6529`), `comment`, `seed-status`, `report`, `torznab`, `serve` (`hf-proxy`).
 
 ## License
 

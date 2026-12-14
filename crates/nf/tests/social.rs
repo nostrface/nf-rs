@@ -80,6 +80,7 @@ fn make_model_event(model_id: &str, title: &str, created_at: i64) -> Value {
         trackers: vec![],
         web_seeds: vec![],
         flat_web_seeds: vec![],
+        ipfs_cids: vec![],
         categories: vec!["openface".into()],
         description: Some("test model".into()),
         seeders: None,

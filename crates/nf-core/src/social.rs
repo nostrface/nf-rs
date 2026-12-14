@@ -121,12 +121,14 @@ pub fn parse_comment_event(event: &Event) -> Option<ParsedCommentEvent> {
 // kind 2005 — "I'm seeding this" status
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct SeedingStatusInput {
     pub info_hash_hex: String,
     pub model_id: String,
     /// optional free-form note (e.g. client/version)
     pub note: Option<String>,
+    /// optional BEP-47/52 slice IDs (e.g. ["s00", "s03"]) when partial-slice seeding; empty for full archive
+    pub slices: Vec<String>,
     pub created_at: Option<i64>,
 }
 
@@ -135,7 +137,17 @@ pub fn build_seeding_status_tags(input: &SeedingStatusInput) -> Result<Vec<Vec<S
     if !is_hex_len_range(&info_hash_hex) {
         return Err(format!("buildSeedingStatusTags: invalid infohash \"{}\"", input.info_hash_hex));
     }
-    Ok(vec![vec!["x".into(), info_hash_hex], vec!["t".into(), input.model_id.clone()]])
+    let mut tags = vec![vec!["x".into(), info_hash_hex], vec!["t".into(), input.model_id.clone()]];
+    let mut seen_slices: Vec<String> = Vec::new();
+    for raw in &input.slices {
+        if let Some(norm) = crate::slices::normalize_slice_id(raw) {
+            if !seen_slices.iter().any(|s| s == &norm) {
+                seen_slices.push(norm.clone());
+                tags.push(vec!["slice".into(), norm]);
+            }
+        }
+    }
+    Ok(tags)
 }
 
 fn is_hex_len_range(s: &str) -> bool {
@@ -152,12 +164,14 @@ pub fn create_seeding_status_event(input: &SeedingStatusInput, secret_key: &[u8;
     Ok(finalize_event(&template, secret_key))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParsedSeedingStatus {
     pub event: Event,
     pub info_hash_hex: String,
     pub model_id: String,
     pub note: String,
+    /// BEP-47/52 slice IDs announced by a partial seeder (empty ⇒ full archive seeder).
+    pub slices: Vec<String>,
 }
 
 pub fn parse_seeding_status_event(event: &Event) -> Option<ParsedSeedingStatus> {
@@ -173,11 +187,25 @@ pub fn parse_seeding_status_event(event: &Event) -> Option<ParsedSeedingStatus> 
     if info_hash_hex.is_empty() || model_id.is_empty() {
         return None;
     }
+    let mut slices: Vec<String> = Vec::new();
+    for t in &event.tags {
+        if t.first().map(|s| s.as_str()) != Some("slice") {
+            continue;
+        }
+        if let Some(raw) = t.get(1) {
+            if let Some(norm) = crate::slices::normalize_slice_id(raw) {
+                if !slices.iter().any(|s| s == &norm) {
+                    slices.push(norm);
+                }
+            }
+        }
+    }
     Some(ParsedSeedingStatus {
         event: event.clone(),
         info_hash_hex: info_hash_hex.to_lowercase(),
         model_id: model_id.clone(),
         note: event.content.clone(),
+        slices,
     })
 }
 

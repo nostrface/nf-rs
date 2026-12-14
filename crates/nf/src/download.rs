@@ -94,6 +94,72 @@ fn resolve_event_owned(
     Ok(matches.into_iter().next().unwrap())
 }
 
+/// Build flat HTTP WebSeed entries for IPFS directory CIDs (appended after WebSeeds).
+/// Honours optional `NF_IPFS_GATEWAYS` (comma-separated) for local/custom IPFS gateways.
+pub fn ipfs_fallback_webseeds(ipfs_cids: &[String]) -> Vec<nf_core::nip35::WebSeed> {
+    let custom: Vec<String> = std::env::var("NF_IPFS_GATEWAYS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let custom_refs: Vec<&str> = custom.iter().map(|s| s.as_str()).collect();
+    let gw_opt = if custom_refs.is_empty() {
+        None
+    } else {
+        Some(custom_refs.as_slice())
+    };
+    let mut out = Vec::new();
+    for cid in ipfs_cids {
+        for url in nf_core::nip35::ipfs_gateway_urls(cid, None, gw_opt) {
+            out.push(nf_core::nip35::WebSeed { url, flat: true });
+        }
+    }
+    out
+}
+
+/// Find a `.torrent` file in `dir` matching `info_hash_hex` (for partial slice seeding).
+fn find_local_torrent_in_dir(dir: &Path, info_hash_hex: &str) -> Option<Vec<u8>> {
+    use sha1::{Digest, Sha1};
+    let want = info_hash_hex.to_lowercase();
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("torrent") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&p) else {
+            continue;
+        };
+        let Ok((decoded, spans)) = nf_core::bencode::bdecode_spans(&bytes) else {
+            continue;
+        };
+        let Some(info) = decoded.get("info") else {
+            continue;
+        };
+        let info_bytes: Vec<u8> = match info {
+            nf_core::bencode::BValue::Bytes(b) => b.clone(),
+            _ => {
+                let Some((_, (start, end))) = spans.iter().find(|(k, _)| k == "info") else {
+                    continue;
+                };
+                bytes[*start..*end].to_vec()
+            }
+        };
+        let hash: String = Sha1::digest(&info_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if hash == want {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 pub fn run_download(
     input: &DownloadInput,
     transport: &dyn RelayTransport,
@@ -107,7 +173,47 @@ pub fn run_download(
         }
     };
 
-    // ---- peers-first engine (trackers + peer wire), then web-seed fallback ----
+    // ---- BEP-47/52 slice selection (--slice sXX) ----
+    let all_slices = nf_core::slices::partition_model_slices(&parsed.files, input.slice_target_bytes);
+    let chosen_slice: Option<nf_core::slices::ModelSlice> = if let Some(ref raw_slice) = input.slice {
+        match nf_core::slices::find_slice(&all_slices, raw_slice) {
+            Some(s) => Some(s.clone()),
+            None => {
+                let avail: Vec<Value> = all_slices
+                    .iter()
+                    .map(|s| json!({"id": s.id, "files": s.files.len(), "size": s.total_size}))
+                    .collect();
+                write_json_pretty(
+                    out,
+                    &json!({
+                        "ok": false,
+                        "error": format!(
+                            "unknown slice \"{}\" for {} ({} slice(s) available)",
+                            raw_slice,
+                            input.model_id,
+                            all_slices.len()
+                        ),
+                        "availableSlices": avail,
+                    }),
+                );
+                return Ok(1);
+            }
+        }
+    } else {
+        None
+    };
+    let target_files: &[nf_core::nip35::ParsedModelFile] = match &chosen_slice {
+        Some(s) => &s.files,
+        None => &parsed.files,
+    };
+    let select_file_names: Option<Vec<String>> = chosen_slice
+        .as_ref()
+        .map(|s| s.files.iter().map(|f| f.name.clone()).collect());
+
+    let mut http_seeds: Vec<nf_core::nip35::WebSeed> = parsed.web_seed_entries.clone();
+    http_seeds.extend(ipfs_fallback_webseeds(&parsed.ipfs_cids));
+
+    // ---- peers-first engine (trackers + peer wire), then web-seed + IPFS fallback ----
     std::fs::create_dir_all(&input.dir)?;
     let dir = Path::new(&input.dir);
 
@@ -120,8 +226,7 @@ pub fn run_download(
     let mut p2p_bytes: Vec<Vec<u8>> = Vec::new();
     let mut p2p_disk_mode = false;
 
-    let hashable: Vec<engine::P2pFile> = parsed
-        .files
+    let hashable: Vec<engine::P2pFile> = target_files
         .iter()
         .filter_map(|f| {
             f.sha256.as_ref().map(|h| engine::P2pFile {
@@ -166,7 +271,7 @@ pub fn run_download(
                     .map(|s| s.to_string())
                 {
                     let meta_timeout = std::time::Duration::from_millis(
-                        input.peer_timeout_ms.unwrap_or(if parsed.web_seeds.is_empty() { 30_000 } else { 15_000 }),
+                        input.peer_timeout_ms.unwrap_or(if http_seeds.is_empty() { 30_000 } else { 15_000 }),
                     );
                     let stall_timeout = std::time::Duration::from_millis(
                         input.stall_timeout_ms.unwrap_or(45_000),
@@ -174,11 +279,12 @@ pub fn run_download(
                     let rq_opts = crate::rqbit_engine::RqbitEngineOptions::from(&input.engine_options);
                     match crate::rqbit_engine::RqbitEngine::new(dir.to_path_buf(), rq_opts) {
                         Ok(rq) => {
-                            match rq.fetch_torrent(
+                            match rq.fetch_torrent_files(
                                 crate::rqbit_engine::RqbitSource::Magnet(magnet),
                                 dir,
                                 plan.trackers.clone(),
                                 vec![],
+                                select_file_names.as_deref(),
                                 meta_timeout,
                                 stall_timeout,
                             ) {
@@ -202,36 +308,39 @@ pub fn run_download(
         }
     }
 
-    if engine_err.is_some() && parsed.web_seeds.is_empty() && !p2p_used {
-        let files_json: Vec<Value> = parsed
-            .files
+    if engine_err.is_some() && http_seeds.is_empty() && !p2p_used {
+        let files_json: Vec<Value> = target_files
             .iter()
             .map(|f| json!({"name": f.name, "size": f.size, "sha256": f.sha256, "pieces_root": f.pieces_root}))
             .collect();
-        write_json_pretty(
-            out,
-            &json!({
-                "ok": true,
-                "needs_torrent_client": true,
-                "modelId": parsed.model_id,
-                "type": parsed.model_type.as_str(),
-                "revision": parsed.revision,
-                "infoHash": parsed.info_hash_hex,
-                "infoHashV2": parsed.info_hash_v2,
-                "magnet": crate::search::parsed_event_json(&parsed).get("magnet"),
-                "files": files_json,
-                "warnings": [],
-                "reason": engine_err,
-            }),
-        );
+        let mut ntc = json!({
+            "ok": true,
+            "needs_torrent_client": true,
+            "modelId": parsed.model_id,
+            "type": parsed.model_type.as_str(),
+            "revision": parsed.revision,
+            "infoHash": parsed.info_hash_hex,
+            "infoHashV2": parsed.info_hash_v2,
+            "magnet": crate::search::parsed_event_json(&parsed).get("magnet"),
+            "files": files_json,
+            "warnings": [],
+            "reason": engine_err,
+        });
+        if let Some(s) = &chosen_slice {
+            ntc["slice"] = json!(s.id);
+            ntc["totalSlices"] = json!(all_slices.len());
+            ntc["sliceFiles"] = json!(s.files.len());
+            ntc["sliceSize"] = json!(s.total_size);
+        }
+        write_json_pretty(out, &ntc);
         return Ok(0);
     }
 
-    // ---- per-file: peer bytes first, then web-seed fallback ----
+    // ---- per-file: peer bytes first, then web-seed + IPFS fallback ----
     let mut results: Vec<Value> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut hashable_idx = 0usize;
-    for f in &parsed.files {
+    for f in target_files {
         let Some(expected) = f.sha256.as_deref() else {
             results.push(json!({"name": f.name, "status": "no-hash-published"}));
             continue;
@@ -292,7 +401,7 @@ pub fn run_download(
                 }
             }
         }
-        // web-seed fallback (BEP-19 / flat)
+        // web-seed + IPFS gateway fallback (BEP-19 / flat)
         let dest = match safe_join(dir, &f.name) {
             Some(d) => d,
             None => {
@@ -300,8 +409,7 @@ pub fn run_download(
                 continue;
             }
         };
-        let candidates: Vec<String> = parsed
-            .web_seed_entries
+        let candidates: Vec<String> = http_seeds
             .iter()
             .flat_map(|w| web_seed_file_urls(w, &f.name, None))
             .collect();
@@ -356,15 +464,6 @@ pub fn run_download(
         .iter()
         .all(|r| r.get("status").and_then(|v| v.as_str()) == Some("verified"));
 
-    // Final p2p object matches the reference engineReport (download.ts:472-527):
-    //   engine ran, complete    → {used:true, engine:<engine name>, transports, complete,
-    //                              downloaded, peers}
-    //   engine ran, incomplete   → used:true with complete:false and the failure text in
-    //                              the optional `error` key (reason stays absent — the
-    //                              engine does not classify why; JSON.stringify drops
-    //                              undefined keys, so the key is simply omitted)
-    //   load failed (NF_ENGINE=none) → {used:false, error}
-    //   never attempted    → {used:false}
     let p2p_report = if p2p_used {
         json!({
             "used": true,
@@ -375,8 +474,6 @@ pub fn run_download(
             "peers": p2p_peers,
         })
     } else if let Some(r) = p2p_reason {
-        // engine was constructed and ran, but the fetch stayed incomplete:
-        // download.ts:519-527 emits used:true here with complete:false.
         json!({
             "used": true,
             "engine": ENGINE_NAME,
@@ -391,28 +488,39 @@ pub fn run_download(
     } else {
         json!({"used": false})
     };
-    // ---- seeding decision (download.ts:573-606): session ? { seeding: true } ----
-    // A seed session starts only when the p2p engine fetched verified bytes,
-    // OR when a web-seed-only download completed and the metainfo can be
-    // rebuilt from disk (download.ts:573-597).
+    // ---- seeding decision (download.ts:573-652): session ? { seeding: true } ----
     let p2p_session = input.seed.is_some() && p2p_used && !p2p_bytes.is_empty();
     let mut webseed_session = false;
     let mut matched_torrent_bytes: Option<Vec<u8>> = None;
     if input.seed.is_some() && !p2p_session && all_ok {
         match load_engine(&input.engine_options) {
             Ok(_) => {
-                let opts = crate::seed::MatchOptions::default();
-                match crate::seed::match_torrent(dir, &parsed, &opts) {
-                    Ok((Some(m), _)) => {
+                if let Some(slice) = &chosen_slice {
+                    // Partial slice seeding: requires an existing .torrent in `dir`
+                    // (cannot rebuild full metainfo when other slices are absent).
+                    if let Some(tb) = find_local_torrent_in_dir(dir, &parsed.info_hash_hex) {
                         webseed_session = true;
-                        matched_torrent_bytes = Some(m.torrent);
+                        matched_torrent_bytes = Some(tb);
+                    } else {
+                        warnings.push(format!(
+                            "slice {} verified on disk; connect to peers with full torrent metadata to seed partial pieces",
+                            slice.id
+                        ));
                     }
-                    Ok((None, _)) => warnings.push(format!(
-                        "cannot seed: torrent metadata unavailable; run `nf seed {} --id {}` with --torrent or --piece-length",
-                        dir.display(),
-                        parsed.model_id
-                    )),
-                    Err(e) => warnings.push(e),
+                } else {
+                    let opts = crate::seed::MatchOptions::default();
+                    match crate::seed::match_torrent(dir, &parsed, &opts) {
+                        Ok((Some(m), _)) => {
+                            webseed_session = true;
+                            matched_torrent_bytes = Some(m.torrent);
+                        }
+                        Ok((None, _)) => warnings.push(format!(
+                            "cannot seed: torrent metadata unavailable; run `nf seed {} --id {}` with --torrent or --piece-length",
+                            dir.display(),
+                            parsed.model_id
+                        )),
+                        Err(e) => warnings.push(e),
+                    }
                 }
             }
             // download.ts:596 — engine disabled/unavailable after a web-seed download.
@@ -432,6 +540,12 @@ pub fn run_download(
         "results": results,
         "warnings": warnings,
     });
+    if let Some(s) = &chosen_slice {
+        final_json["slice"] = json!(s.id);
+        final_json["totalSlices"] = json!(all_slices.len());
+        final_json["sliceFiles"] = json!(s.files.len());
+        final_json["sliceSize"] = json!(s.total_size);
+    }
     if seeding {
         final_json["seeding"] = json!(true);
     }
@@ -452,12 +566,11 @@ pub fn run_download(
                 Err(e) => warnings.push(format!("seeding failed: {e}")),
             }
         } else if webseed_session {
-            // web-seed-only path: seed from disk (metainfo rebuilt above).
+            // web-seed-only path: seed from disk (metainfo rebuilt or partial slice via .torrent).
             let port = input.engine_options.torrent_port.unwrap_or(51413) as u16;
             match load_engine(&input.engine_options) {
                 Ok(eng) => {
-                    let files: Vec<engine::P2pFile> = parsed
-                        .files
+                    let files: Vec<engine::P2pFile> = target_files
                         .iter()
                         .map(|f| engine::P2pFile {
                             name: f.name.clone(),
@@ -465,7 +578,7 @@ pub fn run_download(
                             sha256: f.sha256.clone().unwrap_or_default(),
                         })
                         .collect();
-                    let paths: Vec<PathBuf> = parsed.files.iter().map(|f| dir.join(&f.name)).collect();
+                    let paths: Vec<PathBuf> = target_files.iter().map(|f| dir.join(&f.name)).collect();
                     let plan = engine::plan_sources(
                         &input.engine_options,
                         &parsed.trackers,
@@ -478,11 +591,12 @@ pub fn run_download(
                         eng.opts.dht,
                     ) {
                         if let Some(tbytes) = matched_torrent_bytes.take() {
-                            eng.start_seed_rqbit(
+                            eng.start_seed_rqbit_files(
                                 &parsed.info_hash_hex.to_lowercase(),
                                 tbytes,
                                 dir,
                                 plan.trackers,
+                                select_file_names.as_deref(),
                             )
                         } else {
                             eng.start_seed_dir(&parsed.info_hash_hex.to_lowercase(), &files, &paths, port)
@@ -492,7 +606,7 @@ pub fn run_download(
                     };
                     match handle_res {
                         Ok(handle) => {
-                            let total_ws: u64 = parsed.files.iter().map(|f| f.size).sum();
+                            let total_ws: u64 = target_files.iter().map(|f| f.size).sum();
                             let ws_started = Instant::now();
                             let ws_ratio = policy.ratio;
                             let ws_deadline_ms = policy.time_ms.or_else(|| {
@@ -580,8 +694,13 @@ pub fn web_seed_file_urls(seed: &nf_core::nip35::WebSeed, file_path: &str, torre
 }
 
 /// Resolve `name` under `dir`, refusing paths that escape it (parity of safeJoin()).
-fn safe_join(dir: &Path, name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name.starts_with('/') || name.split('/').any(|c| c == "..") {
+pub(crate) fn safe_join(dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains('\0')
+        || name.split(['/', '\\']).any(|c| c == ".." || c == ".")
+    {
         return None;
     }
     Some(dir.join(name))
@@ -1211,6 +1330,8 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
                 dir: model_dir.to_string_lossy().to_string(),
                 relays: input.relays.clone(),
                 revision: parsed.revision.clone().or_else(|| input.revision.clone()),
+                slice: None,
+                slice_target_bytes: None,
                 authors: input.authors.clone(),
                 p2p: !input.no_p2p,
                 no_default_trackers: false,

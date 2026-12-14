@@ -982,6 +982,8 @@ pub fn run_pledge(
                 dir: dest.clone(),
                 relays: relays.clone(),
                 revision: item.revision.clone(),
+                slice: None,
+                slice_target_bytes: None,
                 authors: Vec::new(),
                 p2p: false,
                 no_default_trackers: false,
