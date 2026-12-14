@@ -1,0 +1,569 @@
+//! `nf seed` — parity of apps/cli/src/seed.ts.
+//!
+//! Seeds already-downloaded files. The metainfo comes from (in order):
+//!   1. `--torrent`, or any top-level `*.torrent` in `<dir>`, accepted only
+//!      if its v1 infohash (sha1 of the info dict) equals the event's `x`;
+//!   2. a rebuild of the BEP-52 hybrid torrent from the event's file list,
+//!      trying the `--piece-length` value (or the size-based schedules
+//!      `openFacePieceLength` / `suggestPieceLength`) and the name candidates
+//!      of seed.ts:73-96.
+//! Local files are checked against the event's sha256 tags (trust boundary):
+//! nothing tampered is ever seeded. Seeding runs on the real engine via
+//! `Engine::start_seed_dir` with the 50ms poll wait policy.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use crate::cli::Res;
+use crate::engine::{load_engine, P2pFile};
+use crate::relay::{query_model_events, RelayTransport};
+use crate::util::{write_json_compact, write_json_pretty, SeedPolicy};
+
+pub struct SeedInput {
+    pub dir: String,
+    pub model_id: String,
+    pub relays: Vec<String>,
+    pub revision: Option<String>,
+    pub authors: Vec<String>,
+    pub torrent_path: Option<String>,
+    pub name: Option<String>,
+    pub piece_length: Option<u32>,
+    pub trackers: Vec<String>,
+    pub policy: Option<SeedPolicy>,
+    pub engine_options: crate::util::EngineOptions,
+}
+
+/// A matched metainfo plus how it was matched (seed.ts:53-59).
+pub struct MatchedTorrent {
+    pub torrent: Vec<u8>,
+    pub matched_by: &'static str,
+    pub name: Option<String>,
+    pub piece_length: Option<u32>,
+    pub source: Option<String>,
+}
+
+/// matchTorrent options (seed.ts:112-207).
+#[derive(Default)]
+pub struct MatchOptions {
+    pub torrent_path: Option<String>,
+    pub name: Option<String>,
+    pub piece_length: Option<u32>,
+}
+
+/// OpenFace deterministic BEP-52 piece-length schedule (seed.ts:62-70).
+fn open_face_piece_length(total_bytes: u64) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    if total_bytes < 64 * MIB {
+        256 * 1024
+    } else if total_bytes < 512 * MIB {
+        MIB as usize
+    } else if total_bytes < 4 * GIB {
+        (4 * MIB) as usize
+    } else if total_bytes < 32 * GIB {
+        (8 * MIB) as usize
+    } else {
+        (16 * MIB) as usize
+    }
+}
+
+/// Name candidates for a rebuild (deduped, order = likelihood), seed.ts:73-96.
+pub fn name_candidates(dir: &Path, p: &nf_core::nip35::ParsedModelEvent, explicit: Option<&str>) -> Vec<String> {
+    if let Some(e) = explicit {
+        return vec![e.to_string()];
+    }
+    let tail = p.model_id.rsplit('/').next().unwrap_or(&p.model_id).to_string();
+    let dbl = p.model_id.replace('/', "--");
+    let rev_names: Vec<String> = match &p.revision {
+        Some(rev) => vec![
+            format!("{dbl}@{}", &rev[..rev.len().min(12)]),
+            format!("{dbl}@{}", &rev[..rev.len().min(8)]),
+            format!("{dbl}@{}", &rev[..rev.len().min(7)]),
+            format!("{dbl}@{rev}"),
+        ],
+        None => vec![],
+    };
+    let base_name = std::fs::canonicalize(dir)
+        .ok()
+        .and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_string()));
+    let mut raw: Vec<String> = rev_names;
+    if let Some(b) = base_name {
+        raw.push(b);
+    }
+    raw.push(tail);
+    if !p.title.is_empty() {
+        raw.push(p.title.clone());
+    }
+    raw.push(p.model_id.replace('/', "-"));
+    raw.push(dbl);
+    raw.push(p.model_id.replace('/', "_"));
+    raw.push(p.model_id.clone());
+    let mut out: Vec<String> = Vec::new();
+    for s in raw {
+        if s.is_empty() {
+            continue;
+        }
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// sha1 of the info dict of a bencoded .torrent (v1 infohash), if parseable.
+fn torrent_file_v1_infohash(bytes: &[u8]) -> Option<String> {
+    let (decoded, spans) = nf_core::bencode::bdecode_spans(bytes).ok()?;
+    if decoded.get("info").is_none() {
+        return None;
+    }
+    let (_, (start, end)) = spans.iter().find(|(k, _)| k == "info")?;
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(&bytes[*start..*end]);
+    Some(hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+struct RebuildFile {
+    rel: String,
+    abs: PathBuf,
+    len: u64,
+}
+
+fn build_hybrid(
+    name: &str,
+    piece_length: usize,
+    pad_last: bool,
+    files: &[RebuildFile],
+    sha256: bool,
+) -> Result<nf_core::hybrid::HybridTorrent, String> {
+    let srcs: Vec<nf_core::hybrid::HybridFileSource> = files
+        .iter()
+        .map(|f| nf_core::hybrid::HybridFileSource {
+            path: f.rel.clone(),
+            source: nf_core::hybrid::FileSource::Path(f.abs.clone()),
+            length: Some(f.len as usize),
+        })
+        .collect();
+    nf_core::hybrid::create_hybrid_torrent(&nf_core::hybrid::HybridTorrentOptions {
+        name: name.to_string(),
+        files: srcs,
+        piece_length,
+        trackers: vec![],
+        url_list: vec![],
+        comment: None,
+        created_by: None,
+        creation_date: nf_core::hybrid::CreationDate::Omit,
+        private: false,
+        pad_last_file: pad_last,
+        sha256,
+    })
+}
+
+/// Find metainfo whose v1 infohash equals the event's `x` (seed.ts:112-207).
+/// Errs on sha256 mismatch against the event (tampered local data).
+pub fn match_torrent(
+    dir: &Path,
+    p: &nf_core::nip35::ParsedModelEvent,
+    opts: &MatchOptions,
+) -> Result<(Option<MatchedTorrent>, Vec<String>), String> {
+    let want = p.info_hash_hex.to_lowercase();
+    let mut tried: Vec<String> = Vec::new();
+
+    // 1. torrent files: explicit --torrent or any top-level *.torrent in dir
+    let candidates: Vec<String> = match &opts.torrent_path {
+        Some(path) => vec![path.clone()],
+        None => std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if e.path().is_file() && name.ends_with(".torrent") {
+                            Some(e.path().to_string_lossy().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    for path in &candidates {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                if let Some(v1) = torrent_file_v1_infohash(&bytes) {
+                    let base = Path::new(path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.clone());
+                    tried.push(format!("torrent-file {base} → {v1}"));
+                    if v1 == want {
+                        return Ok((
+                            Some(MatchedTorrent {
+                                torrent: bytes,
+                                matched_by: "torrent-file",
+                                name: None,
+                                piece_length: None,
+                                source: Some(path.clone()),
+                            }),
+                            tried,
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                if opts.torrent_path.is_some() {
+                    return Err(format!("seed: cannot read --torrent {path}: {e}"));
+                }
+            }
+        }
+    }
+
+    // 2. rebuild from the event's file list
+    let mut files: Vec<RebuildFile> = Vec::new();
+    for f in &p.files {
+        let rel = Path::new(&f.name);
+        if rel.is_absolute() || f.name.contains("..") {
+            return Err(format!("seed: unsafe path in event: {}", f.name));
+        }
+        files.push(RebuildFile {
+            rel: f.name.clone(),
+            abs: dir.join(rel),
+            len: f.size,
+        });
+    }
+    if files.is_empty() {
+        return Err("seed: event lists no files".into());
+    }
+    let total: u64 = files.iter().map(|f| f.len).sum();
+    let is_openface = p
+        .categories
+        .iter()
+        .any(|c| c.to_lowercase() == "openface")
+        || (p.info_hash_v2.is_some() && p.revision.is_some());
+
+    let mut attempts: Vec<(usize, bool)> = Vec::new();
+    let mut seen: Vec<(usize, bool)> = Vec::new();
+    let add_attempt = |piece_length: usize, pad_last: bool, attempts: &mut Vec<(usize, bool)>, seen: &mut Vec<(usize, bool)>| {
+        if !seen.contains(&(piece_length, pad_last)) {
+            seen.push((piece_length, pad_last));
+            attempts.push((piece_length, pad_last));
+        }
+    };
+    if let Some(pl) = opts.piece_length {
+        add_attempt(pl as usize, !is_openface, &mut attempts, &mut seen);
+        add_attempt(pl as usize, is_openface, &mut attempts, &mut seen);
+    } else if is_openface {
+        add_attempt(open_face_piece_length(total), false, &mut attempts, &mut seen);
+        add_attempt(nf_core::hybrid::suggest_piece_length(total as usize), true, &mut attempts, &mut seen);
+        add_attempt(open_face_piece_length(total), true, &mut attempts, &mut seen);
+        add_attempt(nf_core::hybrid::suggest_piece_length(total as usize), false, &mut attempts, &mut seen);
+    } else {
+        add_attempt(nf_core::hybrid::suggest_piece_length(total as usize), true, &mut attempts, &mut seen);
+        add_attempt(open_face_piece_length(total), false, &mut attempts, &mut seen);
+    }
+    let names = name_candidates(dir, p, opts.name.as_deref());
+    if names.is_empty() {
+        return Err("seed: no name candidates".into());
+    }
+
+    for (piece_length, pad_last) in attempts {
+        // probe with sha256=true for the trust check
+        let probe = build_hybrid(&names[0], piece_length, pad_last, &files, true)?;
+        let mut bad: Vec<String> = Vec::new();
+        for bf in &probe.files {
+            let ev = p.files.iter().find(|f| f.name == bf.path);
+            if let (Some(_ev), Some(ev_sha), Some(bf_sha)) = (
+                ev,
+                ev.and_then(|e| e.sha256.as_ref()),
+                bf.sha256.as_ref(),
+            ) {
+                if ev_sha.to_lowercase() != bf_sha.to_lowercase() {
+                    bad.push(bf.path.clone());
+                }
+            }
+        }
+        if !bad.is_empty() {
+            return Err(format!(
+                "seed: local files differ from the event's sha256: {} — refusing to seed",
+                bad.join(", ")
+            ));
+        }
+        let single = probe.single_file;
+        if !single {
+            // multi-file layout: swap names in the info dict
+            for name in &names {
+                let built = build_hybrid(name, piece_length, pad_last, &files, false)?;
+                tried.push(format!(
+                    "rebuild name=\"{name}\" pieceLength={piece_length} padLast={pad_last} → {}",
+                    built.info_hash_v1
+                ));
+                if built.info_hash_v1 == want {
+                    return Ok((
+                        Some(MatchedTorrent {
+                            torrent: built.torrent,
+                            matched_by: "rebuild",
+                            name: Some(name.clone()),
+                            piece_length: Some(piece_length as u32),
+                            source: None,
+                        }),
+                        tried,
+                    ));
+                }
+            }
+        } else {
+            tried.push(format!(
+                "rebuild single-file \"{}\" pieceLength={piece_length} → {}",
+                probe.name, probe.info_hash_v1
+            ));
+            if probe.info_hash_v1 == want {
+                return Ok((
+                    Some(MatchedTorrent {
+                        torrent: probe.torrent,
+                        matched_by: "rebuild",
+                        name: Some(probe.name.clone()),
+                        piece_length: Some(piece_length as u32),
+                        source: None,
+                    }),
+                    tried,
+                ));
+            }
+        }
+        // one file published from a directory → multi-file layout with a
+        // directory name; one file named like the torrent → single-file layout
+        if files.len() == 1 && !single {
+            let built = build_hybrid(&files[0].rel, piece_length, pad_last, &files, false)?;
+            tried.push(format!(
+                "rebuild single-file \"{}\" pieceLength={piece_length} → {}",
+                files[0].rel, built.info_hash_v1
+            ));
+            if built.info_hash_v1 == want {
+                return Ok((
+                    Some(MatchedTorrent {
+                        torrent: built.torrent,
+                        matched_by: "rebuild",
+                        name: Some(files[0].rel.clone()),
+                        piece_length: Some(piece_length as u32),
+                        source: None,
+                    }),
+                    tried,
+                ));
+            }
+        }
+    }
+    Ok((None, tried))
+}
+
+/// Count the bad files carried by match_torrent's sha256-mismatch error
+/// ("seed: local files differ from the event's sha256: a, b — refusing to
+/// seed"), used to fill the reference's `<n>` piece count.
+fn sha256_mismatch_bad_count(err: &str) -> usize {
+    err.split_once("sha256: ")
+        .map(|(_, rest)| rest.split(" — refusing").next().unwrap_or(rest))
+        .map(|files| files.split(',').filter(|s| !s.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+pub fn run_seed(
+    input: &SeedInput,
+    transport: &dyn RelayTransport,
+    out: &mut dyn Write,
+) -> Res<i32> {
+    let events = query_model_events(transport, &input.relays, json!({"#d": [input.model_id]}), 30_000)?;
+    let mut best: Option<&nf_core::nip35::ParsedModelEvent> = None;
+    for ev in &events {
+        if ev.model_id != input.model_id {
+            continue;
+        }
+        if best.map(|b| ev.event.created_at > b.event.created_at).unwrap_or(true) {
+            best = Some(ev);
+        }
+    }
+    let Some(parsed) = best else {
+        write_json_pretty(
+            out,
+            &json!({
+                "ok": false,
+                "error": format!("no kind-2003 event found for {}", input.model_id),
+            }),
+        );
+        return Ok(1);
+    };
+
+    // v1 infohash gate (seed.ts:218-221)
+    let ih = &parsed.info_hash_hex;
+    if ih.len() != 40 || !ih.chars().all(|c| c.is_ascii_hexdigit()) {
+        write_json_pretty(
+            out,
+            &json!({
+                "ok": false,
+                "error": "event has no v1 infohash (x); cannot seed with the v1 engine",
+            }),
+        );
+        return Ok(1);
+    }
+
+    let dir = std::fs::canonicalize(&input.dir)
+        .map_err(|e| format!("seed: cannot resolve {}: {e}", input.dir))?;
+    let opts = MatchOptions {
+        torrent_path: input.torrent_path.clone(),
+        name: input.name.clone(),
+        piece_length: input.piece_length,
+    };
+    // seed.ts:253-259 — when local data is missing/corrupt the reference
+    // refuses to seed with {ok:false, error:"<n> piece(s) missing or corrupt
+    // in <dir>; refusing to seed partial data", infoHash} and exit 1, instead
+    // of a bare Err that loses the infoHash key.
+    let (matched, tried) = match match_torrent(&dir, parsed, &opts) {
+        Ok(v) => v,
+        Err(e) if e.starts_with("seed: local files differ from the event's sha256") => {
+            let n = sha256_mismatch_bad_count(&e);
+            write_json_compact(
+                out,
+                &json!({
+                    "ok": false,
+                    "error": format!(
+                        "{n} piece(s) missing or corrupt in {}; refusing to seed partial data",
+                        dir.display()
+                    ),
+                    "infoHash": parsed.info_hash_hex,
+                }),
+            );
+            return Ok(1);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let Some(m) = matched else {
+        write_json_pretty(
+            out,
+            &json!({
+                "ok": false,
+                "error": "no metainfo matches the event infohash; pass --torrent <file>, --name <torrent name> or --piece-length <n>",
+                "infoHash": parsed.info_hash_hex,
+                "tried": tried,
+            }),
+        );
+        return Ok(1);
+    };
+
+    let engine = match load_engine(&input.engine_options) {
+        Ok(e) => e,
+        Err(err) => {
+            write_json_pretty(
+                out,
+                &json!({
+                    "ok": false,
+                    "error": format!("torrent engine unavailable: {err}"),
+                }),
+            );
+            return Ok(1);
+        }
+    };
+
+    // trackers: dedupe(event t tags + --tracker) (seed.ts:249)
+    let mut trackers: Vec<String> = Vec::new();
+    for t in parsed.trackers.iter().chain(input.trackers.iter()) {
+        let s = t.trim();
+        if !s.is_empty() && !trackers.iter().any(|x| x == s) {
+            trackers.push(s.to_string());
+        }
+    }
+
+    let files: Vec<P2pFile> = parsed
+        .files
+        .iter()
+        .map(|f| P2pFile {
+            name: f.name.clone(),
+            size: f.size,
+            sha256: f.sha256.clone().unwrap_or_default(),
+        })
+        .collect();
+    let paths: Vec<PathBuf> = parsed.files.iter().map(|f| dir.join(&f.name)).collect();
+    let port = engine.opts.torrent_port.unwrap_or(0) as u16;
+    let handle = engine.start_seed_dir(&parsed.info_hash_hex.to_lowercase(), &files, &paths, port)?;
+
+    // transports: parity of webtorrent.ts:108-114
+    let mut transports = vec!["tcp".to_string()];
+    if engine.opts.dht {
+        transports.push("dht".to_string());
+    }
+    if !trackers.is_empty() {
+        transports.push("trackers".to_string());
+    }
+
+    let mut seeding = json!({
+        "ok": true,
+        "seeding": true,
+        "modelId": input.model_id,
+        "infoHash": parsed.info_hash_hex,
+        "infoHashV2": parsed.info_hash_v2,
+        "matchedBy": m.matched_by,
+        "engine": "webtorrent",
+        "transports": transports,
+        "trackers": trackers,
+    });
+    if let Some(name) = &m.name {
+        seeding["name"] = json!(name);
+    }
+    if let Some(pl) = m.piece_length {
+        seeding["pieceLength"] = json!(pl);
+    }
+    if let Some(src) = &m.source {
+        seeding["torrentFile"] = json!(src);
+    }
+    write_json_pretty(out, &seeding);
+
+    // 50ms poll wait policy (deadline now+time_ms, ratio=uploaded/total).
+    // download.ts:395 — with no --seed-ratio / --seed-time the session seeds
+    // continuously until an external stop (SIGINT); the NF_SEED_MAX_MS env
+    // hook gives the offline suite a deterministic bound without a signal.
+    let total: u64 = parsed.files.iter().map(|f| f.size).sum();
+    let started = Instant::now();
+    let deadline_ms = input
+        .policy
+        .as_ref()
+        .and_then(|p| p.time_ms)
+        .or_else(|| {
+            std::env::var("NF_SEED_MAX_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        });
+    let deadline = deadline_ms.map(|t| started + Duration::from_millis(t));
+    let ratio = input.policy.as_ref().and_then(|p| p.ratio);
+    loop {
+        if let Some(d) = deadline {
+            if Instant::now() >= d {
+                break;
+            }
+        }
+        if let Some(r) = ratio {
+            if total > 0 && (handle.uploaded() as f64) / (total as f64) >= r {
+                break;
+            }
+        }
+        // no --seed-ratio / --seed-time / NF_SEED_MAX_MS: keep seeding
+        // continuously until stop (download.ts:395 "{} = until stop/SIGINT").
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    handle.stop();
+    let stats = handle.join()?;
+    // Final seeded line (seed.ts:284 + download.ts:396-402):
+    // {ok,seeded,infoHash,reason,uploaded,ratio,seededMs}.
+    let policy = input.policy.clone().unwrap_or_default();
+    write_json_compact(
+        out,
+        &json!({
+            "ok": true,
+            "seeded": true,
+            "infoHash": parsed.info_hash_hex,
+            "reason": crate::download::seed_stop_reason(&policy, stats.ratio),
+            "uploaded": stats.uploaded,
+            "ratio": stats.ratio,
+            "seededMs": started.elapsed().as_millis() as u64,
+        }),
+    );
+    Ok(0)
+}

@@ -1,0 +1,1214 @@
+//! `nf download` / `nf pull` and `nf run` — flag parsing and web-seed fallback.
+//!
+//! Parity of apps/cli/src/download.ts (web-seed half):
+//!   * web seed URL semantics — `["webseed", base, "flat"]` → base+path (HF
+//!     resolve layout); `["webseed", base]` → base+path (legacy), then
+//!     BEP-19 `base + <torrent name>/path` when the torrent name is known.
+//!   * streaming to `<dest>.part`, resume with HTTP `Range`/206 when a
+//!     partial exists, SHA-256 of the whole file, and `rename(part, dest)`
+//!     only after the full hash is verified (never keep unverified bytes).
+//!   * failover across all mirrors on SHA-256 mismatch; per-file statuses
+//!     `verified | tampered | missing | no-hash-published`.
+//!
+//! The full peers-first BitTorrent engine lands in a later task (goal #7859);
+//! engine-dependent pulls degrade to the needs_torrent_client / error JSON
+//! exactly like the TS code when no engine is available.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::cli::{Res, DownloadInput};
+use crate::engine::{self, load_engine};
+use crate::relay::{query_model_events, RelayTransport};
+use crate::util::write_json_pretty;
+
+pub struct RunInput {
+    pub target: String,
+    pub dir: Option<String>,
+    pub relays: Vec<String>,
+    pub revision: Option<String>,
+    pub authors: Vec<String>,
+    pub runtime: String,
+    pub file: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u32>,
+    pub chat: bool,
+    pub dry_run: bool,
+    pub no_p2p: bool,
+    pub trackers: Vec<String>,
+    pub peer_timeout_ms: Option<u64>,
+    pub stall_timeout_ms: Option<u64>,
+    pub extra_args: Vec<String>,
+    pub engine_options: crate::util::EngineOptions,
+}
+
+fn resolve_event_owned(
+    model_id: &str,
+    revision: Option<&str>,
+    relays: &[String],
+    transport: &dyn RelayTransport,
+) -> Result<nf_core::nip35::ParsedModelEvent, Value> {
+    let events = query_model_events(transport, relays, json!({"#d": [model_id]}), 30_000)
+        .map_err(|e| json!({"ok": false, "error": e}))?;
+    // Candidates for modelId (any revision); dedupe their revision tags into
+    // availableRevisions (parity of selectModelEvent + download.ts:450).
+    let mut candidates: Vec<nf_core::nip35::ParsedModelEvent> = Vec::new();
+    let mut available_revisions: Vec<String> = Vec::new();
+    for ev in events {
+        if ev.model_id != model_id {
+            continue;
+        }
+        if let Some(rev) = ev.revision.clone() {
+            if !available_revisions.iter().any(|r| r == &rev) {
+                available_revisions.push(rev);
+            }
+        }
+        candidates.push(ev);
+    }
+    let matches: Vec<nf_core::nip35::ParsedModelEvent> = candidates
+        .into_iter()
+        .filter(|e| match revision {
+            Some(rev) => e.revision.as_deref() == Some(rev),
+            None => true,
+        })
+        .collect();
+    if matches.is_empty() {
+        return Err(match revision {
+            Some(rev) => json!({
+                "ok": false,
+                "error": format!("no kind-2003 event for {model_id} at revision {rev}"),
+                "availableRevisions": available_revisions,
+            }),
+            None => json!({
+                "ok": false,
+                "error": format!("no kind-2003 event found for {model_id}"),
+                "availableRevisions": available_revisions,
+            }),
+        });
+    }
+    let mut matches = matches;
+    matches.sort_by_key(|e| std::cmp::Reverse(e.event.created_at));
+    Ok(matches.into_iter().next().unwrap())
+}
+
+pub fn run_download(
+    input: &DownloadInput,
+    transport: &dyn RelayTransport,
+    out: &mut dyn Write,
+) -> Res<i32> {
+    let parsed = match resolve_event_owned(&input.model_id, input.revision.as_deref(), &input.relays, transport) {
+        Ok(p) => p,
+        Err(v) => {
+            write_json_pretty(out, &v);
+            return Ok(1);
+        }
+    };
+
+    // ---- peers-first engine (trackers + peer wire), then web-seed fallback ----
+    std::fs::create_dir_all(&input.dir)?;
+    let dir = Path::new(&input.dir);
+
+    let mut engine_err: Option<String> = None;
+    let mut p2p_used = false;
+    let mut p2p_reason: Option<String> = None;
+    let mut p2p_downloaded: u64 = 0;
+    let mut p2p_peers: usize = 0;
+    // verified bytes from peers for the files that published a sha256 tag
+    let mut p2p_bytes: Vec<Vec<u8>> = Vec::new();
+
+    let hashable: Vec<engine::P2pFile> = parsed
+        .files
+        .iter()
+        .filter_map(|f| {
+            f.sha256.as_ref().map(|h| engine::P2pFile {
+                name: f.name.clone(),
+                size: f.size,
+                sha256: h.clone(),
+            })
+        })
+        .collect();
+
+    if input.p2p && !hashable.is_empty() {
+        match load_engine(&input.engine_options) {
+            Ok(eng) => {
+                let plan = engine::plan_sources(
+                    &input.engine_options,
+                    &parsed.trackers,
+                    &input.trackers,
+                    input.no_default_trackers,
+                );
+                match eng.fetch(
+                    &parsed.info_hash_hex,
+                    &plan.trackers,
+                    &hashable,
+                    input.peer_timeout_ms,
+                ) {
+                    Ok(res) => {
+                        p2p_used = true;
+                        p2p_downloaded = res.downloaded;
+                        p2p_peers = res.peers;
+                        p2p_bytes = res.bytes;
+                    }
+                    Err(e) => p2p_reason = Some(e),
+                }
+            }
+            Err(e) => engine_err = Some(e),
+        }
+    }
+
+    if engine_err.is_some() && parsed.web_seeds.is_empty() && !p2p_used {
+        let files_json: Vec<Value> = parsed
+            .files
+            .iter()
+            .map(|f| json!({"name": f.name, "size": f.size, "sha256": f.sha256, "pieces_root": f.pieces_root}))
+            .collect();
+        write_json_pretty(
+            out,
+            &json!({
+                "ok": true,
+                "needs_torrent_client": true,
+                "modelId": parsed.model_id,
+                "type": parsed.model_type.as_str(),
+                "revision": parsed.revision,
+                "infoHash": parsed.info_hash_hex,
+                "infoHashV2": parsed.info_hash_v2,
+                "magnet": crate::search::parsed_event_json(&parsed).get("magnet"),
+                "files": files_json,
+                "warnings": [],
+                "reason": engine_err,
+            }),
+        );
+        return Ok(0);
+    }
+
+    // ---- per-file: peer bytes first, then web-seed fallback ----
+    let mut results: Vec<Value> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut hashable_idx = 0usize;
+    for f in &parsed.files {
+        let Some(expected) = f.sha256.as_deref() else {
+            results.push(json!({"name": f.name, "status": "no-hash-published"}));
+            continue;
+        };
+        // peers-first: use the engine-verified bytes when available
+        if p2p_used && hashable_idx < p2p_bytes.len() {
+            let bytes = &p2p_bytes[hashable_idx];
+            hashable_idx += 1;
+            let dest = match safe_join(dir, &f.name) {
+                Some(d) => d,
+                None => {
+                    results.push(json!({"name": f.name, "status": "missing", "expected": expected, "error": "unsafe path in event"}));
+                    continue;
+                }
+            };
+            if crate::util::sha256_hex_bytes(bytes) == expected.to_lowercase() {
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&dest, bytes) {
+                    Ok(_) => {
+                        results.push(json!({
+                            "name": f.name,
+                            "status": "verified",
+                            "size": bytes.len() as u64,
+                            "expected": expected,
+                            "url": null,
+                            "source": "p2p",
+                        }));
+                        continue;
+                    }
+                    Err(e) => {
+                        results.push(json!({"name": f.name, "status": "missing", "expected": expected, "error": format!("write {}: {e}", dest.display())}));
+                        continue;
+                    }
+                }
+            }
+        }
+        // web-seed fallback (BEP-19 / flat)
+        let dest = match safe_join(dir, &f.name) {
+            Some(d) => d,
+            None => {
+                results.push(json!({"name": f.name, "status": "missing", "expected": expected, "error": "unsafe path in event"}));
+                continue;
+            }
+        };
+        let candidates: Vec<String> = parsed
+            .web_seed_entries
+            .iter()
+            .flat_map(|w| web_seed_file_urls(w, &f.name, None))
+            .collect();
+        let mut last_error: Option<String> = None;
+        let mut last_tampered: Option<(String, u64)> = None;
+        let mut done = false;
+        for url in candidates {
+            match download_file_http(&url, &dest, expected) {
+                Ok(r) if r.verified => {
+                    results.push(json!({
+                        "name": f.name,
+                        "status": "verified",
+                        "size": r.size,
+                        "expected": expected,
+                        "url": url,
+                        "source": "http",
+                    }));
+                    done = true;
+                    break;
+                }
+                // Mirror returned wrong bytes — discard the .part (never keep
+                // unverified bytes for resume) and fail over to the next seed.
+                Ok(r) => {
+                    last_tampered = Some((url, r.size));
+                }
+                Err(e) => {
+                    last_error = Some(e);
+                }
+            }
+        }
+        if !done {
+            match last_tampered {
+                Some((url, size)) => {
+                    results.push(json!({
+                        "name": f.name,
+                        "status": "tampered",
+                        "size": size,
+                        "expected": expected,
+                        "url": url,
+                        "error": "all webseed mirrors failed SHA-256 verification",
+                    }));
+                    warnings.push(format!("webseed mirror {url}: SHA-256 mismatch for {}", f.name));
+                }
+                None => {
+                    results.push(json!({"name": f.name, "status": "missing", "expected": expected, "error": last_error}));
+                }
+            }
+        }
+    }
+
+    let all_ok = results
+        .iter()
+        .all(|r| r.get("status").and_then(|v| v.as_str()) == Some("verified"));
+
+    // Final p2p object matches the reference engineReport (download.ts:472-527):
+    //   engine ran, complete    → {used:true, engine:<engine name>, transports, complete,
+    //                              downloaded, peers}
+    //   engine ran, incomplete   → used:true with complete:false and the failure text in
+    //                              the optional `error` key (reason stays absent — the
+    //                              engine does not classify why; JSON.stringify drops
+    //                              undefined keys, so the key is simply omitted)
+    //   load failed (NF_ENGINE=none) → {used:false, error}
+    //   never attempted    → {used:false}
+    let p2p_report = if p2p_used {
+        json!({
+            "used": true,
+            "engine": ENGINE_NAME,
+            "transports": ["tcp"],
+            "complete": true,
+            "downloaded": p2p_downloaded,
+            "peers": p2p_peers,
+        })
+    } else if let Some(r) = p2p_reason {
+        // engine was constructed and ran, but the fetch stayed incomplete:
+        // download.ts:519-527 emits used:true here with complete:false.
+        json!({
+            "used": true,
+            "engine": ENGINE_NAME,
+            "transports": ["tcp"],
+            "complete": false,
+            "error": r,
+            "downloaded": 0u64,
+            "peers": 0usize,
+        })
+    } else if let Some(e) = engine_err {
+        json!({"used": false, "error": e})
+    } else {
+        json!({"used": false})
+    };
+    // ---- seeding decision (download.ts:573-606): session ? { seeding: true } ----
+    // A seed session starts only when the p2p engine fetched verified bytes,
+    // OR when a web-seed-only download completed and the metainfo can be
+    // rebuilt from disk (download.ts:573-597).
+    let p2p_session = input.seed.is_some() && p2p_used && !p2p_bytes.is_empty();
+    let mut webseed_session = false;
+    if input.seed.is_some() && !p2p_session && all_ok {
+        match load_engine(&input.engine_options) {
+            Ok(_) => {
+                let opts = crate::seed::MatchOptions::default();
+                match crate::seed::match_torrent(dir, &parsed, &opts) {
+                    Ok((Some(_), _)) => webseed_session = true,
+                    Ok((None, _)) => warnings.push(format!(
+                        "cannot seed: torrent metadata unavailable; run `nf seed {} --id {}` with --torrent or --piece-length",
+                        dir.display(),
+                        parsed.model_id
+                    )),
+                    Err(e) => warnings.push(e),
+                }
+            }
+            // download.ts:596 — engine disabled/unavailable after a web-seed download.
+            Err(_) => warnings.push("cannot seed: BitTorrent engine unavailable".into()),
+        }
+    }
+    let seeding = p2p_session || webseed_session;
+    let mut final_json = json!({
+        "ok": all_ok,
+        "modelId": parsed.model_id,
+        "type": parsed.model_type.as_str(),
+        "revision": parsed.revision,
+        "infoHash": parsed.info_hash_hex,
+        "infoHashV2": parsed.info_hash_v2,
+        "magnet": crate::search::parsed_event_json(&parsed).get("magnet"),
+        "p2p": p2p_report,
+        "results": results,
+        "warnings": warnings,
+    });
+    if seeding {
+        final_json["seeding"] = json!(true);
+    }
+    write_json_pretty(out, &final_json);
+
+    // ---- seeding (--seed / --seed-ratio / --seed-time): never seed unverified bytes ----
+    if let Some(policy) = input.seed.as_ref() {
+        if p2p_session {
+            // p2p path: seed the engine verified bytes.
+            let port = input.engine_options.torrent_port.unwrap_or(51413) as u16;
+            match load_engine(&input.engine_options) {
+                Ok(eng) => match eng.seed(&parsed.info_hash_hex, &hashable, &p2p_bytes, policy, port) {
+                    Ok(stats) => {
+                        write_json_pretty(out, &seed_line_json(&parsed.info_hash_hex, policy, &stats));
+                    }
+                    Err(e) => warnings.push(format!("seeding failed: {e}")),
+                },
+                Err(e) => warnings.push(format!("seeding failed: {e}")),
+            }
+        } else if webseed_session {
+            // web-seed-only path: seed from disk (metainfo rebuilt above).
+            let port = input.engine_options.torrent_port.unwrap_or(51413) as u16;
+            match load_engine(&input.engine_options) {
+                Ok(eng) => {
+                    let files: Vec<engine::P2pFile> = parsed
+                        .files
+                        .iter()
+                        .map(|f| engine::P2pFile {
+                            name: f.name.clone(),
+                            size: f.size,
+                            sha256: f.sha256.clone().unwrap_or_default(),
+                        })
+                        .collect();
+                    let paths: Vec<PathBuf> = parsed.files.iter().map(|f| dir.join(&f.name)).collect();
+                    match eng.start_seed_dir(&parsed.info_hash_hex.to_lowercase(), &files, &paths, port) {
+                        Ok(handle) => {
+                            let total_ws: u64 = parsed.files.iter().map(|f| f.size).sum();
+                            let ws_started = Instant::now();
+                            let ws_ratio = policy.ratio;
+                            let ws_deadline_ms = policy.time_ms.or_else(|| {
+                                std::env::var("NF_SEED_MAX_MS")
+                                    .ok()
+                                    .and_then(|v| v.trim().parse::<u64>().ok())
+                            });
+                            let ws_deadline = ws_deadline_ms.map(|t| ws_started + Duration::from_millis(t));
+                            loop {
+                                if let Some(d) = ws_deadline {
+                                    if Instant::now() >= d {
+                                        break;
+                                    }
+                                }
+                                if let Some(r) = ws_ratio {
+                                    if total_ws > 0 && (handle.uploaded() as f64) / (total_ws as f64) >= r {
+                                        break;
+                                    }
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            handle.stop();
+                            match handle.join() {
+                                Ok(stats) => {
+                                    write_json_pretty(out, &seed_line_json(&parsed.info_hash_hex, policy, &stats));
+                                }
+                                Err(e) => warnings.push(format!("seeding failed: {e}")),
+                            }
+                        }
+                        Err(e) => warnings.push(format!("seeding failed: {e}")),
+                    }
+                }
+                Err(e) => warnings.push(format!("seeding failed: {e}")),
+            }
+        }
+    }
+
+    Ok(if all_ok { 0 } else { 1 })
+}
+
+/// Outcome of one web-seed file download (parity of downloadFile()).
+pub struct HttpFileOutcome {
+    pub verified: bool,
+    pub size: u64,
+}
+
+/// Percent-encode one path segment (parity of encodeURIComponent).
+fn percent_encode_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'!' | b'*' | b'\'' | b'(' | b')' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn join_url(base: &str, encoded_path: &str) -> String {
+    if base.ends_with('/') {
+        format!("{base}{encoded_path}")
+    } else {
+        format!("{base}/{encoded_path}")
+    }
+}
+
+/// Candidate URLs for one file on one web seed (parity of webSeedFileUrls()).
+/// `["webseed", base, "flat"]` → base+path; `["webseed", base]` → base+path,
+/// then BEP-19 `base + <torrentName>/path` when a torrent name is known.
+pub fn web_seed_file_urls(seed: &nf_core::nip35::WebSeed, file_path: &str, torrent_name: Option<&str>) -> Vec<String> {
+    let enc: String = file_path
+        .split('/')
+        .map(percent_encode_component)
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut out = vec![join_url(&seed.url, &enc)];
+    if !seed.flat && seed.url.ends_with('/') {
+        if let Some(tn) = torrent_name.filter(|t| !t.is_empty()) {
+            out.push(format!("{}{}/{}", seed.url, percent_encode_component(tn), enc));
+        }
+    }
+    out
+}
+
+/// Resolve `name` under `dir`, refusing paths that escape it (parity of safeJoin()).
+fn safe_join(dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.starts_with('/') || name.split('/').any(|c| c == "..") {
+        return None;
+    }
+    Some(dir.join(name))
+}
+
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+/// Minimal plain-HTTP GET (offline build: no TLS, no peers). Sends
+/// `Range: bytes=<n>-` when a partial .part exists.
+fn http_get(url: &str, range_from: Option<u64>) -> Result<HttpResponse, String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "https webseed not available in this offline build".to_string())?;
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("bad port in webseed {url}"))?),
+        None => (host_port, 80),
+    };
+    let addr = format!("{host}:{port}");
+    let mut stream = std::net::TcpStream::connect(&addr)
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let mut req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: */*\r\n");
+    if let Some(n) = range_from {
+        req.push_str(&format!("Range: bytes={n}-\r\n"));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write request to {url}: {e}"))?;
+    let mut raw: Vec<u8> = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response from {url}: {e}"))?;
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response for {url}"))?;
+    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("bad HTTP status line for {url}"))?;
+    Ok(HttpResponse {
+        status,
+        body: raw[hdr_end + 4..].to_vec(),
+    })
+}
+
+/// Streaming download of one file with resume support and SHA-256 verified
+/// before the final rename (parity of downloadFile()). The destination is
+/// only created when the whole-file hash matches; a tampered body leaves no
+/// `.part` behind so the next mirror starts clean.
+pub fn download_file_http(url: &str, dest: &Path, expected_sha256: &str) -> Result<HttpFileOutcome, String> {
+    let mut part_os = dest.as_os_str().to_os_string();
+    part_os.push(".part");
+    let part = PathBuf::from(part_os);
+    if let Some(parent) = part.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let existing = std::fs::read(&part).unwrap_or_default();
+    let existing_len = existing.len() as u64;
+    let resp = http_get(url, if existing_len > 0 { Some(existing_len) } else { None })?;
+    if resp.status != 200 && resp.status != 206 {
+        return Err(format!("HTTP {} for {url}", resp.status));
+    }
+    // Resume only when the server honoured the Range (206); a 200 restarts.
+    let resume = existing_len > 0 && resp.status == 206;
+    let mut full: Vec<u8> = if resume { existing } else { Vec::new() };
+    full.extend_from_slice(&resp.body);
+
+    // Hash the whole file (resumed prefix + new bytes) before renaming.
+    let actual = crate::util::sha256_hex_bytes(&full);
+    std::fs::write(&part, &full).map_err(|e| format!("write {}: {e}", part.display()))?;
+    if actual == expected_sha256.to_lowercase() {
+        std::fs::rename(&part, dest).map_err(|e| format!("rename to {}: {e}", dest.display()))?;
+        Ok(HttpFileOutcome { verified: true, size: full.len() as u64 })
+    } else {
+        let _ = std::fs::remove_file(&part);
+        Ok(HttpFileOutcome { verified: false, size: full.len() as u64 })
+    }
+}
+
+/// Engine name reported in the p2p object (parity of the reference
+/// `engine.name`; cross_seed.rs reports the same "webtorrent" name).
+pub const ENGINE_NAME: &str = "webtorrent";
+
+/// Seeding stop reason (parity of seedUntil() in download.ts:396-436): the
+/// ratio is checked first, then the time policy, otherwise "stopped".
+pub fn seed_stop_reason(policy: &crate::util::SeedPolicy, ratio: f64) -> &'static str {
+    if policy.ratio.map_or(false, |r| ratio >= r) {
+        "ratio"
+    } else if policy.time_ms.is_some() {
+        "time"
+    } else {
+        "stopped"
+    }
+}
+
+/// The `seeded` line (download.ts:624): {ok:true, seeded:true, infoHash,
+/// reason, uploaded, ratio, seededMs}.
+pub fn seed_line_json(
+    info_hash: &str,
+    policy: &crate::util::SeedPolicy,
+    stats: &engine::SeedStats,
+) -> Value {
+    json!({
+        "ok": true,
+        "seeded": true,
+        "infoHash": info_hash,
+        "reason": seed_stop_reason(policy, stats.ratio),
+        "uploaded": stats.uploaded,
+        "ratio": stats.ratio,
+        "seededMs": stats.seeded_ms,
+    })
+}
+
+fn base_name(p: &str) -> String {
+    p.rsplit('/').next().unwrap_or(p).to_string()
+}
+
+/// `-00001-of-<digits>.gguf` split-shard suffix (run.ts:118 regex).
+fn ends_with_shard_00001(name: &str) -> bool {
+    let l = name.to_lowercase();
+    let Some(i) = l.find("-00001-of-") else { return false };
+    let tail = &l[i + "-00001-of-".len()..];
+    match tail.strip_suffix(".gguf") {
+        Some(digits) => !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// mlx repo detection (run.ts:128-132): an mlx format, or a `\bmlx\b` word
+/// in the model id or title.
+fn is_mlx_repo(ev: &nf_core::nip35::ParsedModelEvent) -> bool {
+    if ev.formats.iter().any(|f| f.eq_ignore_ascii_case("mlx")) {
+        return true;
+    }
+    let has_word = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .any(|tok| tok.eq_ignore_ascii_case("mlx"))
+    };
+    has_word(&ev.model_id) || has_word(&ev.title)
+}
+
+/// Pick the best GGUF file (run.ts:95-126): skip mmproj helpers, prefer the
+/// first split shard, then the quant preference list, then the largest file.
+fn pick_gguf_file(
+    files: &[nf_core::nip35::ParsedModelFile],
+    explicit: Option<&str>,
+) -> Result<Option<String>, String> {
+    let ggufs: Vec<&nf_core::nip35::ParsedModelFile> = files
+        .iter()
+        .filter(|f| f.name.to_lowercase().ends_with(".gguf"))
+        .collect();
+    if ggufs.is_empty() {
+        return Ok(None);
+    }
+    if let Some(explicit) = explicit {
+        let clean = explicit.trim().to_lowercase();
+        if let Some(f) = ggufs.iter().find(|f| {
+            f.name.to_lowercase() == clean || base_name(&f.name).to_lowercase() == clean
+        }) {
+            return Ok(Some(f.name.clone()));
+        }
+        if let Some(f) = ggufs.iter().find(|f| f.name.to_lowercase().contains(&clean)) {
+            return Ok(Some(f.name.clone()));
+        }
+        let names: Vec<&str> = ggufs.iter().map(|f| f.name.as_str()).collect();
+        return Err(format!(
+            "run: --file \"{}\" not found among GGUF files: {}",
+            explicit,
+            names.join(", ")
+        ));
+    }
+    // Filter out multimodal projector files unless they are the only GGUFs
+    let primary: Vec<&nf_core::nip35::ParsedModelFile> = ggufs
+        .iter()
+        .copied()
+        .filter(|f| !base_name(&f.name).to_lowercase().contains("mmproj"))
+        .collect();
+    let pool: &[&nf_core::nip35::ParsedModelFile] =
+        if primary.is_empty() { ggufs.as_slice() } else { primary.as_slice() };
+    // For split GGUFs (model-00001-of-00004.gguf) always pick shard 00001
+    let first_splits: Vec<&nf_core::nip35::ParsedModelFile> = pool
+        .iter()
+        .copied()
+        .filter(|f| ends_with_shard_00001(&f.name))
+        .collect();
+    let candidates: &[&nf_core::nip35::ParsedModelFile] =
+        if first_splits.is_empty() { pool } else { first_splits.as_slice() };
+    for pref in ["q4_k_m", "iq4_nl", "iq4_xs", "q5_k_m", "q6_k", "q8_0", "q4_0"] {
+        if let Some(f) = candidates
+            .iter()
+            .find(|f| f.name.to_lowercase().contains(pref))
+        {
+            return Ok(Some(f.name.clone()));
+        }
+    }
+    Ok(Some(
+        candidates
+            .iter()
+            .max_by_key(|f| f.size)
+            .map(|f| f.name.clone())
+            .unwrap_or_default(),
+    ))
+}
+
+/// Local inference runtime plan (parity of RuntimePlan in run.ts:61-69).
+struct RuntimePlan {
+    runtime: String,
+    bin: String,
+    args: Vec<String>,
+    entrypoint: String,
+    endpoint: Option<String>,
+    ollama_model_name: Option<String>,
+    ollama_modelfile_path: Option<PathBuf>,
+}
+
+/// `which`-style PATH presence check (run.ts:78-82).
+fn has_bin(bin: &str) -> bool {
+    let path = std::env::var("PATH").unwrap_or_default();
+    path.split(':').any(|dir| {
+        if dir.is_empty() {
+            return false;
+        }
+        let cand = Path::new(dir).join(bin);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&cand)
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::metadata(&cand)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+        }
+    })
+}
+
+/// ollama model slug (run.ts:187).
+fn sanitize_slug(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Plan which local inference runtime + argv to launch for a verified model
+/// directory (parity of planRuntime, run.ts:135-281).
+fn plan_runtime(
+    ev: &nf_core::nip35::ParsedModelEvent,
+    model_dir: &Path,
+    input: &RunInput,
+) -> Result<(Option<RuntimePlan>, String, Vec<String>), String> {
+    let host = input.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = input.port.unwrap_or(8080);
+    let extra = input.extra_args.clone();
+
+    let gguf_rel = pick_gguf_file(&ev.files, input.file.as_deref())?;
+    let has_safetensors = ev
+        .files
+        .iter()
+        .any(|f| f.name.to_lowercase().ends_with(".safetensors"));
+    let mlx = is_mlx_repo(ev);
+
+    let kind: String = if gguf_rel.is_some() {
+        "gguf".into()
+    } else if mlx {
+        "mlx".into()
+    } else if has_safetensors {
+        "safetensors".into()
+    } else {
+        "unknown".into()
+    };
+
+    let make_gguf_plan = |rt: &str| -> Option<RuntimePlan> {
+        let rel = gguf_rel.clone()?;
+        let gguf_abs = safe_join(model_dir, &rel)?;
+        let mut args: Vec<String> = vec!["-m".into(), gguf_abs.to_string_lossy().to_string()];
+        match rt {
+            "llama-server" => args
+                .extend(["--host".into(), host.clone(), "--port".into(), port.to_string()]),
+            "llama-cli" => args.push("-cnv".into()),
+            _ => {}
+        }
+        args.extend(extra.iter().cloned());
+        let slug = format!(
+            "nf-{}-{}",
+            sanitize_slug(&ev.model_id.to_lowercase()),
+            ev.info_hash_hex.chars().take(8).collect::<String>()
+        );
+        Some(RuntimePlan {
+            runtime: rt.into(),
+            bin: rt.into(),
+            args,
+            entrypoint: gguf_abs.to_string_lossy().to_string(),
+            endpoint: if rt == "llama-server" {
+                Some(format!("http://{host}:{port}/v1"))
+            } else {
+                None
+            },
+            ollama_model_name: if rt == "ollama" { Some(slug) } else { None },
+            ollama_modelfile_path: if rt == "ollama" {
+                Some(model_dir.join(".Modelfile.nostrface"))
+            } else {
+                None
+            },
+        })
+    };
+
+    let make_mlx_plan = || RuntimePlan {
+        runtime: "mlx-lm".into(),
+        bin: "mlx_lm.server".into(),
+        args: vec![
+            "--model".into(),
+            model_dir.to_string_lossy().to_string(),
+            "--host".into(),
+            host.clone(),
+            "--port".into(),
+            port.to_string(),
+        ],
+        entrypoint: model_dir.to_string_lossy().to_string(),
+        endpoint: Some(format!("http://{host}:{port}/v1")),
+        ollama_model_name: None,
+        ollama_modelfile_path: None,
+    };
+
+    let make_vllm_plan = || RuntimePlan {
+        runtime: "vllm".into(),
+        bin: "vllm".into(),
+        args: vec![
+            "serve".into(),
+            model_dir.to_string_lossy().to_string(),
+            "--host".into(),
+            host.clone(),
+            "--port".into(),
+            port.to_string(),
+        ],
+        entrypoint: model_dir.to_string_lossy().to_string(),
+        endpoint: Some(format!("http://{host}:{port}/v1")),
+        ollama_model_name: None,
+        ollama_modelfile_path: None,
+    };
+
+    let wanted = input.runtime.as_str();
+    if wanted != "auto" {
+        if matches!(wanted, "llama-server" | "llama-cli" | "ollama") {
+            if gguf_rel.is_none() {
+                return Err(format!(
+                    "run: --runtime {wanted} requires a GGUF model, but {} has no .gguf files",
+                    ev.model_id
+                ));
+            }
+            if !has_bin(wanted) {
+                return Err(format!("run: requested runtime \"{wanted}\" was not found in PATH"));
+            }
+            return Ok((make_gguf_plan(wanted), kind, Vec::new()));
+        }
+        if wanted == "mlx-lm" {
+            if !has_bin("mlx_lm.server") {
+                return Err("run: requested runtime \"mlx_lm.server\" was not found in PATH".into());
+            }
+            return Ok((Some(make_mlx_plan()), kind, Vec::new()));
+        }
+        if wanted == "vllm" {
+            if !has_bin("vllm") {
+                return Err("run: requested runtime \"vllm\" was not found in PATH".into());
+            }
+            return Ok((Some(make_vllm_plan()), kind, Vec::new()));
+        }
+    }
+
+    // Auto-detect best installed runtime for the model's format
+    if kind == "gguf" {
+        let order: [&str; 3] = if input.chat {
+            ["llama-cli", "ollama", "llama-server"]
+        } else {
+            ["llama-server", "llama-cli", "ollama"]
+        };
+        for rt in order {
+            if has_bin(rt) {
+                return Ok((make_gguf_plan(rt), kind, Vec::new()));
+            }
+        }
+        return Ok((
+            None,
+            kind,
+            vec![
+                "brew install llama.cpp   # provides llama-server & llama-cli".into(),
+                "https://ollama.com/download   # alternative GGUF runtime".into(),
+            ],
+        ));
+    }
+
+    if kind == "mlx" {
+        if has_bin("mlx_lm.server") {
+            return Ok((Some(make_mlx_plan()), kind, Vec::new()));
+        }
+        return Ok((
+            None,
+            kind,
+            vec!["pip install mlx-lm   # provides mlx_lm.server (Apple Silicon)".into()],
+        ));
+    }
+
+    if kind == "safetensors" {
+        if has_bin("vllm") {
+            return Ok((Some(make_vllm_plan()), kind, Vec::new()));
+        }
+        if cfg!(target_os = "macos") && has_bin("mlx_lm.server") {
+            return Ok((Some(make_mlx_plan()), kind, Vec::new()));
+        }
+        return Ok((
+            None,
+            kind,
+            vec![
+                "pip install vllm   # OpenAI-compatible server for safetensors (Linux/CUDA)".into(),
+                "pip install mlx-lm   # Apple Silicon server for safetensors/MLX".into(),
+            ],
+        ));
+    }
+
+    Ok((
+        None,
+        kind,
+        vec!["No GGUF, MLX, or safetensors weights detected in this archive.".into()],
+    ))
+}
+
+/// Re-hash every event file under model_dir against its `sha256` tag
+/// (parity of verifyAgainstEvent, download.ts:327-362).
+fn verify_against_event(ev: &nf_core::nip35::ParsedModelEvent, model_dir: &Path) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for f in &ev.files {
+        let Some(expected) = f.sha256.as_deref() else {
+            out.push(json!({"name": f.name, "status": "no-hash-published"}));
+            continue;
+        };
+        let Some(dest) = safe_join(model_dir, &f.name) else {
+            out.push(json!({"name": f.name, "status": "missing", "expected": expected, "error": "unsafe path in event"}));
+            continue;
+        };
+        match std::fs::metadata(&dest) {
+            Ok(st) if st.is_file() => {
+                match nf_core::verify::verify_file(&dest.to_string_lossy(), expected) {
+                    Ok(r) => out.push(json!({
+                        "name": f.name,
+                        "status": r.status.as_str(),
+                        "expected": expected,
+                        "actual": r.actual,
+                        "size": st.len(),
+                    })),
+                    Err(e) => out.push(json!({
+                        "name": f.name,
+                        "status": "missing",
+                        "expected": expected,
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+            _ => out.push(json!({"name": f.name, "status": "missing", "expected": expected})),
+        }
+    }
+    out
+}
+
+/// allFilesVerified (run.ts:318-320): non-empty and every file verified.
+fn all_files_verified(checks: &[Value]) -> bool {
+    !checks.is_empty()
+        && checks
+            .iter()
+            .all(|c| c.get("status").and_then(|v| v.as_str()) == Some("verified"))
+}
+
+fn command_json(plan: &RuntimePlan) -> Value {
+    let mut arr = vec![json!(plan.bin)];
+    arr.extend(plan.args.iter().cloned().map(|a| json!(a)));
+    Value::Array(arr)
+}
+
+/// `nf run` (parity of runModel, run.ts:347-569): resolve the kind-2003
+/// manifest, verify/pull the weights with SHA-256 gates, plan a local
+/// runtime and launch it with inherited stdio, returning its exit code.
+pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn Write) -> Res<i32> {
+    // resolve target: 40/64 hex → infohash, else model id
+    let is_hex = input.target.len() == 40 || input.target.len() == 64;
+    let events = query_model_events(transport, &input.relays, json!({}), 30_000)
+        .map_err(|e| format!("run: query relays: {e}"))?;
+    let parsed = events.iter().find(|e| {
+        if is_hex {
+            e.info_hash_hex == input.target || e.info_hash_v2.as_deref() == Some(input.target.as_str())
+        } else {
+            e.model_id == input.target
+        }
+    });
+    let Some(parsed) = parsed else {
+        write_json_pretty(
+            out,
+            &json!({
+                "ok": false,
+                "error": format!("model not found on configured relays: {}", input.target),
+                "relays": input.relays,
+            }),
+        );
+        return Ok(1);
+    };
+    if parsed.model_type.as_str() == "dataset" {
+        write_json_pretty(
+            out,
+            &json!({
+                "ok": false,
+                "error": format!("run: {} is a dataset; use hf-import/pull for dataset files", input.target),
+            }),
+        );
+        return Ok(1);
+    }
+
+    // modelDir = --dir || XDG_DATA_HOME|~/.local/share/nostrface/models/<infohash>
+    // (parity of defaultModelCacheDir, run.ts:72-75)
+    let model_dir = match input.dir.as_deref().filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let xdg = std::env::var("XDG_DATA_HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var("HOME").ok().map(|h| format!("{h}/.local/share")))
+                .unwrap_or_else(|| ".".to_string());
+            Path::new(&xdg)
+                .join("nostrface")
+                .join("models")
+                .join(parsed.info_hash_hex.to_lowercase())
+        }
+    };
+
+    let (plan, kind, install_hints) = plan_runtime(parsed, &model_dir, input)?;
+
+    // Strict SHA-256 cache gate (run.ts:392-416): tampered files never run.
+    let checks = verify_against_event(parsed, &model_dir);
+    let cached = all_files_verified(&checks);
+    let tampered: Vec<Value> = checks
+        .iter()
+        .filter(|c| c.get("status").and_then(|v| v.as_str()) == Some("tampered"))
+        .cloned()
+        .collect();
+    if !tampered.is_empty() {
+        write_json_pretty(
+            out,
+            &json!({
+                "ok": false,
+                "verified": false,
+                "error": "SHA-256 verification failed on cached weights before load — refusing to execute tampered files",
+                "modelId": parsed.model_id,
+                "infoHash": parsed.info_hash_hex,
+                "modelDir": model_dir.to_string_lossy(),
+                "tampered": tampered,
+            }),
+        );
+        return Ok(1);
+    }
+
+    if input.dry_run {
+        write_json_pretty(
+            out,
+            &json!({
+                "ok": true,
+                "dryRun": true,
+                "modelId": parsed.model_id,
+                "infoHash": parsed.info_hash_hex,
+                "modelDir": model_dir.to_string_lossy(),
+                "cached": cached,
+                "verified": cached,
+                "formatKind": kind,
+                "runtime": plan.as_ref().map(|p| p.runtime.clone()),
+                "command": plan.as_ref().map(command_json),
+                "endpoint": plan.as_ref().and_then(|p| p.endpoint.clone()),
+                "installHints": install_hints,
+            }),
+        );
+        return Ok(0);
+    }
+
+    // Pull missing weights via the download engine (run.ts:442-481)
+    if !cached {
+        std::fs::create_dir_all(&model_dir)
+            .map_err(|e| format!("run: mkdir {}: {e}", model_dir.display()))?;
+        let mut dl_buf: Vec<u8> = Vec::new();
+        let dl_rc = run_download(
+            &DownloadInput {
+                model_id: parsed.model_id.clone(),
+                dir: model_dir.to_string_lossy().to_string(),
+                relays: input.relays.clone(),
+                revision: parsed.revision.clone().or_else(|| input.revision.clone()),
+                authors: input.authors.clone(),
+                p2p: !input.no_p2p,
+                no_default_trackers: false,
+                peer_timeout_ms: input.peer_timeout_ms,
+                stall_timeout_ms: input.stall_timeout_ms,
+                trackers: input.trackers.clone(),
+                seed: None,
+                engine_options: input.engine_options.clone(),
+            },
+            transport,
+            &mut dl_buf,
+        )?;
+        if dl_rc != 0 {
+            let dl_out = String::from_utf8_lossy(&dl_buf).trim().to_string();
+            write_json_pretty(
+                out,
+                &json!({
+                    "ok": false,
+                    "error": "failed to pull verified weights before load",
+                    "modelId": parsed.model_id,
+                    "modelDir": model_dir.to_string_lossy(),
+                    "downloadOutput": if dl_out.is_empty() { Value::Null } else { json!(dl_out) },
+                }),
+            );
+            return Ok(dl_rc);
+        }
+        // Re-verify every file on disk after pull before launching (run.ts:483-501)
+        let checks = verify_against_event(parsed, &model_dir);
+        if !all_files_verified(&checks) {
+            write_json_pretty(
+                out,
+                &json!({
+                    "ok": false,
+                    "verified": false,
+                    "error": "SHA-256 verification failed after pull — refusing to load unverified weights",
+                    "modelId": parsed.model_id,
+                    "modelDir": model_dir.to_string_lossy(),
+                    "files": checks,
+                }),
+            );
+            return Ok(1);
+        }
+    }
+
+    let Some(plan) = plan else {
+        write_json_pretty(
+            out,
+            &json!({
+                "ok": false,
+                "verified": true,
+                "cached": cached,
+                "modelId": parsed.model_id,
+                "infoHash": parsed.info_hash_hex,
+                "modelDir": model_dir.to_string_lossy(),
+                "formatKind": kind,
+                "error": format!("weights are SHA-256 verified on disk, but no local {kind} runtime was found in PATH"),
+                "installHints": install_hints,
+            }),
+        );
+        return Ok(1);
+    };
+
+    // ollama: register the verified GGUF via a Modelfile (run.ts:525-547)
+    if plan.runtime == "ollama" {
+        if let (Some(mf), Some(name)) = (&plan.ollama_modelfile_path, plan.ollama_model_name.clone()) {
+            std::fs::write(mf, format!("FROM {}\n", plan.entrypoint))
+                .map_err(|e| format!("run: write Modelfile: {e}"))?;
+            let rc = std::process::Command::new("ollama")
+                .args(["create", &name, "-f", &mf.to_string_lossy()])
+                .current_dir(&model_dir)
+                .status()
+                .map_err(|e| format!("run: spawn ollama: {e}"))?
+                .code()
+                .unwrap_or(130);
+            if rc != 0 {
+                write_json_pretty(
+                    out,
+                    &json!({
+                        "ok": false,
+                        "verified": true,
+                        "error": format!("ollama create exited with code {rc}"),
+                        "modelId": parsed.model_id,
+                        "modelDir": model_dir.to_string_lossy(),
+                    }),
+                );
+                return Ok(rc);
+            }
+        }
+    }
+
+    write_json_pretty(
+        out,
+        &json!({
+            "ok": true,
+            "verified": true,
+            "cached": cached,
+            "modelId": parsed.model_id,
+            "infoHash": parsed.info_hash_hex,
+            "modelDir": model_dir.to_string_lossy(),
+            "runtime": plan.runtime,
+            "entrypoint": plan.entrypoint,
+            "endpoint": plan.endpoint,
+            "command": command_json(&plan),
+        }),
+    );
+
+    // Launch the runtime with inherited stdio and cwd=modelDir (run.ts:549-569);
+    // a signal-killed child reports 130 (run.ts:342).
+    let status = std::process::Command::new(&plan.bin)
+        .args(&plan.args)
+        .current_dir(&model_dir)
+        .status()
+        .map_err(|e| format!("run: spawn {}: {e}", plan.bin))?;
+    Ok(status.code().unwrap_or(130))
+}

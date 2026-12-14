@@ -1,0 +1,164 @@
+{
+  "generator": "libtorrent 2.1.3.0",
+  "contentFormula": "byte[i] = (i*7 + seed*13 + (i >> 8)) & 0xff",
+  "cases": [
+    {
+      "name": "single-small",
+      "pieceLength": 16384,
+      "single": true,
+      "files": [
+        {
+          "path": "tiny.bin",
+          "size": 1000,
+          "seed": 1
+        }
+      ],
+      "infoHashV1": "a16d62d06228c7896548b14b23628ecd83c84c3f",
+      "infoHashV2": "04bfc38ac380d12beab9eb2b0767cca8b26119291f8a5f191d25a617f1128424",
+      "torrentSha256": "35d4c6a42b148f013127b5386769b54a05f13a8515728fb06c9a1c65b3a34df9"
+    },
+    {
+      "name": "single-multipiece",
+      "pieceLength": 32768,
+      "single": true,
+      "files": [
+        {
+          "path": "model.gguf",
+          "size": 100000,
+          "seed": 2
+        }
+      ],
+      "infoHashV1": "244a2ea07d1d1ada3b18e7c1ec836aba1ca2205b",
+      "infoHashV2": "801af1100dbbe0ca06f4deb89fbea283d77940b8305e1ae05a483e87f5f5172b",
+      "torrentSha256": "1f6a26b409010b4d70a97443345f29e6eb647090e02aefd84d4c4ea3602acd5b"
+    },
+    {
+      "name": "single-exact-piece",
+      "pieceLength": 65536,
+      "single": true,
+      "files": [
+        {
+          "path": "exact.bin",
+          "size": 65536,
+          "seed": 3
+        }
+      ],
+      "infoHashV1": "a210d432882430a0ae47d7bdae07888a155be88d",
+      "infoHashV2": "ffd09bab8e7385ee403544a21c4692622860b0a3a47fbc9741965778d104ac94",
+      "torrentSha256": "7ad681e53fcc6c04e4f64b9483bb7c518cce04b1a8165518dbf73da2881696f6"
+    },
+    {
+      "name": "single-subpiece-3blocks",
+      "pieceLength": 131072,
+      "single": true,
+      "files": [
+        {
+          "path": "three.bin",
+          "size": 40000,
+          "seed": 17
+        }
+      ],
+      "infoHashV1": "68057875cdf91d425a5aae7d9cf4c67b042ec2df",
+      "infoHashV2": "5cffa907ec0675181aa56577d4e0843519fcaa324750a5045aa57cfa89c07a2e",
+      "torrentSha256": "5f42f371fcbd683a555360d8cfa71b5746540371088dc4ec97d84a0e29bdb4dc"
+    },
+    {
+      "name": "multi-nested",
+      "pieceLength": 32768,
+      "single": false,
+      "dir": "my-model",
+      "files": [
+        {
+          "path": "config.json",
+          "size": 517,
+          "seed": 4
+        },
+        {
+          "path": "model-00001.safetensors",
+          "size": 200003,
+          "seed": 5
+        },
+        {
+          "path": "model-00002.safetensors",
+          "size": 65536,
+          "seed": 6
+        },
+        {
+          "path": "sub/notes.txt",
+          "size": 16384,
+          "seed": 7
+        },
+        {
+          "path": "sub/deeper/z.bin",
+          "size": 40000,
+          "seed": 8
+        },
+        {
+          "path": "README.md",
+          "size": 33,
+          "seed": 9
+        }
+      ],
+      "infoHashV1": "0590661c08c499e8fea743d69a66fc36d992bf65",
+      "infoHashV2": "e0e227e1cde7ce7781f95d23279b4ffd96a4063dae1b467617e741ed024094bf",
+      "torrentSha256": "e359ffcd5980f2e36fba03270c7302482e9b1faffe3b09275d13809e21eaec04"
+    },
+    {
+      "name": "multi-unicode",
+      "pieceLength": 16384,
+      "single": false,
+      "dir": "données",
+      "files": [
+        {
+          "path": "a.txt",
+          "size": 20000,
+          "seed": 10
+        },
+        {
+          "path": "é/ü.bin",
+          "size": 5,
+          "seed": 11
+        },
+        {
+          "path": "Z.bin",
+          "size": 17000,
+          "seed": 12
+        }
+      ],
+      "infoHashV1": "58388c611b85b27c12e4be48160bfe1a2f57d011",
+      "infoHashV2": "882d9464951454aec573975a4b2797c06fb6d9b549f6909efc280872127c112d",
+      "torrentSha256": "0517148bb777cf8b93c89af5a43224467f41a48abf77b781d23640209b220092"
+    },
+    {
+      "name": "multi-empty-file",
+      "pieceLength": 16384,
+      "single": false,
+      "dir": "with-empty",
+      "files": [
+        {
+          "path": "a-b.bin",
+          "size": 3000,
+          "seed": 13
+        },
+        {
+          "path": "a/b.bin",
+          "size": 49152,
+          "seed": 14
+        },
+        {
+          "path": "empty.txt",
+          "size": 0,
+          "seed": 15
+        },
+        {
+          "path": "zz.bin",
+          "size": 16385,
+          "seed": 16
+        }
+      ],
+      "infoHashV1": "3b824c30005390faf85db7b03182c78b5da9850c",
+      "infoHashV2": "7e424a0a466b9e7059deef488514af37f2c0be3a62c5f6e835b7b07e34cb69d4",
+      "torrentSha256": "3b7759ef7ee3c11907188f212b381e2eb356bb737f55e04a21b5f9f8b5b4cdcf"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+[package]
+name = "nf"
+version = "0.1.0"
+edition = "2021"
+description = "nostrface nf CLI — Rust parity of apps/cli (publish/search/info/download/verify/run/seed/seed-hf-cache/cross-seed/pledge/scrape/comment/seed-status/report/torznab/hf-import/import)"
+license = "MIT"
+
+[[bin]]
+name = "nf"
+path = "src/main.rs"
+
+[dependencies]
+nf-core = { path = "../nf-core" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.10"
+sha2 = "0.10"
+
+[dev-dependencies]

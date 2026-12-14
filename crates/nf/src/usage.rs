@@ -1,0 +1,28 @@
+//! USAGE text — verbatim parity of apps/cli/src/cli.ts USAGE at e807da9,
+//! including the pledge line.
+
+pub fn usage() -> String {
+    [
+    "usage (NostrFace CLI — https://nostrface.co):",
+    "  nf pull|download <org/name> [--dir ./org/name] [--revision sha] [--author npub]... [--relay ws://a | --relays a,b]",
+    "       [--no-p2p] [--no-dht] [--tracker url]... [--peer-timeout 15s] [--upload-limit 10M] [--download-limit 50M] [--bt-port 51413] [--max-conns 55] [--seed [--seed-ratio N] [--seed-time 1h]]",
+    "  nf run <org/name|infohash> [--dir ./models] [--runtime auto|llama-server|llama-cli|mlx-lm|vllm|ollama] [--file quant.gguf] [--port 8080] [--chat] [--dry-run] [-- <runtime args>]",
+    "  nf seed <dir> --id <org/name> [--torrent f.torrent] [--name N] [--piece-length N] [--upload-limit 10M] [--bt-port 51413] [--max-conns 55] [--seed-ratio N] [--seed-time 1h]",
+    "  nf seed-hf-cache [cacheDir] [--publish --nsec nsec1...] [--dry-run] [--filter substr] [--type model|dataset] [--limit N] [--upload-limit 10M] [--bt-port 51413] [--seed-ratio N] [--seed-time 1h]",
+    "  nf pledge [--disk 50G] [--upload-limit 5M] [--dir <path>] [--bt-port 51413] [--max-conns 40] [--yes] [--dry-run] [--reconfigure] [--startup | --no-startup] [--no-cross-seed] [--uninstall]",
+    "  nf cross-seed [--auto] [--dir <path>]... [--staging-dir <path>] [--dry-run] [--watch 30m | --daemon] [--filter substr] [--type model|dataset] [--limit N] [--upload-limit 10M] [--bt-port 51413] [--max-conns 55] [--seed-ratio N] [--seed-time 1h]",
+    "  nf publish <dir> --id org/name [--type model|dataset] [meta flags] [--tracker url]... [--no-default-trackers] [--relays ws://...] [--nsec nsec1...]",
+    "  nf search <query> [--relay ws://a | --relays a,b]",
+    "  nf info <org/model> [--relay ws://a | --relays a,b]",
+    "  nf verify --event-file ev.json --dir ./downloads",
+    "  nf scrape <org/name> | --all [--tracker url]... [--no-default-trackers] [--timeout 8s] [--publish --nsec nsec1...]",
+    "  nf hf-import <org/name> [--dataset] [--revision rev] [--out dir]",
+    "  nf import <openface|pirateface> [org/name ...] [--limit N] [--type model|dataset] [--min-seeders N] [--with-health] [--scrape] [--dry-run] [--relays ws://...] [--nsec nsec1...]",
+    "  nf publish <dir> --from-hf <org/name> [--dataset] [meta flags]   (HF prefill + revision pin + flat webseed)",
+    "  nf comment <modelId> --content ... [--relay ws://a | --relays a,b]",
+    "  nf seed-status <modelId> [--seeding | --no-seeding] [--relay ws://a | --relays a,b]",
+    "  nf report <modelId> --type spam|mislabeled|malware|scam|other [--relay ws://a | --relays a,b]",
+    "  nf torznab --port 9117 --relay ws://a [--json]   (Torznab indexer at /api)",
+    ]
+    .join("\n")
+}

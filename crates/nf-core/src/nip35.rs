@@ -1,0 +1,428 @@
+//! NIP-35 (kind 2003) model/dataset publish events for OpenWeights.
+//!
+//! Rust parity of `packages/core/src/nip35.ts`. Tag layout:
+//!   ["title", title], ["t", title] (legacy), ["d", modelId],
+//!   ["x", infoHashHex], ["i", "btmh:1220<v2hex>"]?, ["type", model|dataset],
+//!   ["revision", sha]?, ["upstream", url]?, ["format", fmt]*,
+//!   ["size", totalBytes]?, ["tracker", url]*, ["license", l]?,
+//!   ["architecture", a]?, ["quantization", q]?, ["params", p]?,
+//!   ["file", name, size, piecesRoot?]*, ["sha256", name, hex]*,
+//!   ["webseed", url]*, ["webseed", url, "flat"]*, ["category", c]*,
+//!   ["seeders", n]?, ["leechers", n]?
+
+use crate::event::{finalize_event, verify_event, Event, EventTemplate};
+
+pub const MODEL_EVENT_KIND: u32 = 2003;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelType {
+    Model,
+    Dataset,
+}
+
+impl ModelType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelType::Model => "model",
+            ModelType::Dataset => "dataset",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelFile {
+    pub name: String,
+    pub size: u64,
+    /// official SHA-256 (hex), when published
+    pub sha256: Option<String>,
+    /// BEP-52 v2 pieces root (hex), when the torrent is v2/hybrid
+    pub pieces_root: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebSeed {
+    pub url: String,
+    /// true ⇒ `base + path` (HF resolve layout); false ⇒ BEP-19 semantics
+    pub flat: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ModelPublishInput {
+    pub title: String,
+    /// org/model, e.g. "meta-llama/Llama-3-70B"
+    pub model_id: String,
+    pub info_hash_hex: String,
+    /// v2 infohash (64 hex) for hybrid/v2 torrents
+    pub info_hash_v2_hex: Option<String>,
+    /// default "model"; always emitted explicitly
+    pub model_type: Option<ModelType>,
+    /// upstream commit (e.g. HF `sha`) the bytes are pinned to
+    pub revision: Option<String>,
+    /// upstream page, e.g. https://huggingface.co/<id>
+    pub upstream: Option<String>,
+    /// file formats
+    pub formats: Vec<String>,
+    /// total payload bytes
+    pub total_size: Option<u64>,
+    pub trackers: Vec<String>,
+    pub license: Option<String>,
+    pub architecture: Option<String>,
+    pub quantization: Option<String>,
+    /// parameter count label, e.g. "70B"
+    pub params: Option<String>,
+    pub files: Vec<ModelFile>,
+    /// BEP-19 web seeds (`["webseed", url]`)
+    pub web_seeds: Vec<String>,
+    /// flat web seeds (`["webseed", url, "flat"]`), e.g. HF resolve bases
+    pub flat_web_seeds: Vec<String>,
+    pub categories: Vec<String>,
+    pub description: Option<String>,
+    /// reported swarm stats, optional
+    pub seeders: Option<i64>,
+    pub leechers: Option<i64>,
+    /// override created_at (seconds) for deterministic tests
+    pub created_at: Option<i64>,
+}
+
+fn is_hex_len(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn build_model_tags(input: &ModelPublishInput) -> Result<Vec<Vec<String>>, String> {
+    let info_hash_hex = input.info_hash_hex.to_lowercase();
+    if !is_hex_len(&info_hash_hex, 40) && !is_hex_len(&info_hash_hex, 64) {
+        return Err(format!("buildModelTags: invalid infohash \"{}\"", input.info_hash_hex));
+    }
+    if let Some(t) = input.model_type {
+        // only model|dataset are valid; Option enforces this
+        let _ = t;
+    }
+    let mut tags: Vec<Vec<String>> = vec![
+        vec!["title".into(), input.title.clone()],
+        vec!["t".into(), input.title.clone()], // legacy title (one release)
+        vec!["d".into(), input.model_id.clone()],
+        vec!["x".into(), info_hash_hex.clone()],
+    ];
+    if let Some(v2) = &input.info_hash_v2_hex {
+        let v2 = v2.to_lowercase();
+        if !is_hex_len(&v2, 64) {
+            return Err(format!("buildModelTags: invalid v2 infohash \"{}\"", input.info_hash_v2_hex.as_deref().unwrap_or("")));
+        }
+        tags.push(vec!["i".into(), format!("btmh:1220{v2}")]);
+    }
+    tags.push(vec!["type".into(), input.model_type.unwrap_or(ModelType::Model).as_str().to_string()]);
+    if let Some(r) = &input.revision {
+        tags.push(vec!["revision".into(), r.clone()]);
+    }
+    if let Some(u) = &input.upstream {
+        tags.push(vec!["upstream".into(), u.clone()]);
+    }
+    for f in &input.formats {
+        tags.push(vec!["format".into(), f.clone()]);
+    }
+    if let Some(ts) = input.total_size {
+        tags.push(vec!["size".into(), ts.to_string()]);
+    }
+    for tr in &input.trackers {
+        tags.push(vec!["tracker".into(), tr.clone()]);
+    }
+    if let Some(l) = &input.license {
+        tags.push(vec!["license".into(), l.clone()]);
+    }
+    if let Some(a) = &input.architecture {
+        tags.push(vec!["architecture".into(), a.clone()]);
+    }
+    if let Some(q) = &input.quantization {
+        tags.push(vec!["quantization".into(), q.clone()]);
+    }
+    if let Some(p) = &input.params {
+        tags.push(vec!["params".into(), p.clone()]);
+    }
+    for f in &input.files {
+        let mut ft = vec!["file".into(), f.name.clone(), f.size.to_string()];
+        if let Some(pr) = &f.pieces_root {
+            let pr = pr.to_lowercase();
+            if !is_hex_len(&pr, 64) {
+                return Err(format!("buildModelTags: invalid pieces root for \"{}\"", f.name));
+            }
+            ft.push(pr);
+        }
+        tags.push(ft);
+        if let Some(s) = &f.sha256 {
+            tags.push(vec!["sha256".into(), f.name.clone(), s.to_lowercase()]);
+        }
+    }
+    for ws in &input.web_seeds {
+        tags.push(vec!["webseed".into(), ws.clone()]);
+    }
+    for ws in &input.flat_web_seeds {
+        tags.push(vec!["webseed".into(), ws.clone(), "flat".into()]);
+    }
+    for c in &input.categories {
+        tags.push(vec!["category".into(), c.clone()]);
+    }
+    if let Some(s) = input.seeders {
+        tags.push(vec!["seeders".into(), s.to_string()]);
+    }
+    if let Some(l) = input.leechers {
+        tags.push(vec!["leechers".into(), l.to_string()]);
+    }
+    Ok(tags)
+}
+
+/// Create and sign a kind-2003 event.
+pub fn create_model_event(input: &ModelPublishInput, secret_key: &[u8; 32]) -> Result<Event, String> {
+    let tags = build_model_tags(input)?;
+    let template = EventTemplate {
+        kind: MODEL_EVENT_KIND,
+        created_at: input.created_at.unwrap_or_else(now_secs),
+        tags,
+        content: input.description.clone().unwrap_or_default(),
+    };
+    Ok(finalize_event(&template, secret_key))
+}
+
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedModelFile {
+    pub name: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+    pub pieces_root: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ParsedModelEvent {
+    pub event: Event,
+    pub title: String,
+    pub model_id: String,
+    pub info_hash_hex: String,
+    /// v2 infohash (64 hex) from `["i", "btmh:1220…"]`
+    pub info_hash_v2: Option<String>,
+    /// "model" unless the event says `["type", "dataset"]`
+    pub model_type: ModelType,
+    pub revision: Option<String>,
+    pub upstream: Option<String>,
+    /// de-duplicated, lowercase
+    pub formats: Vec<String>,
+    /// `size` tag when valid, else the sum of file sizes
+    pub total_size: u64,
+    pub trackers: Vec<String>,
+    pub license: Option<String>,
+    pub architecture: Option<String>,
+    pub quantization: Option<String>,
+    pub params: Option<String>,
+    pub files: Vec<ParsedModelFile>,
+    /// every web seed URL (flat and BEP-19), in tag order
+    pub web_seeds: Vec<String>,
+    /// web seeds with their URL semantics
+    pub web_seed_entries: Vec<WebSeed>,
+    pub categories: Vec<String>,
+    pub description: String,
+}
+
+/// Verify the signature (strict) and extract structured fields.
+/// Returns None for wrong kind, bad signature, or missing required tags.
+pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
+    if event.kind != MODEL_EVENT_KIND {
+        return None;
+    }
+    if !verify_event(event) {
+        return None;
+    }
+
+    let by_tag = |name: &str| -> Vec<&Vec<String>> {
+        event.tags.iter().filter(|t| t.first().map(|s| s.as_str()) == Some(name)).collect()
+    };
+    let first = |name: &str| -> Option<String> {
+        by_tag(name).first().and_then(|t| t.get(1)).filter(|s| !s.is_empty()).cloned()
+    };
+
+    // NIP-35 `title` wins; legacy events carry the title in `t`
+    let title = first("title").or_else(|| first("t"))?;
+    let model_id = first("d")?;
+    let info_hash_hex = first("x")?;
+
+    let mut sha256_by_name: Vec<(String, String)> = Vec::new();
+    for t in by_tag("sha256") {
+        if let (Some(name), Some(hex)) = (t.get(1), t.get(2)) {
+            if !name.is_empty() && !hex.is_empty() {
+                sha256_by_name.push((name.clone(), hex.to_lowercase()));
+            }
+        }
+    }
+    let files: Vec<ParsedModelFile> = by_tag("file")
+        .iter()
+        .map(|t| {
+            let name = t.get(1).cloned().unwrap_or_default();
+            let size = t.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let mut f = ParsedModelFile {
+                name: name.clone(),
+                size,
+                sha256: sha256_by_name.iter().find(|(n, _)| *n == name).map(|(_, h)| h.clone()),
+                pieces_root: None,
+            };
+            if let Some(pr) = t.get(3) {
+                let pr = pr.to_lowercase();
+                if is_hex_len(&pr, 64) {
+                    f.pieces_root = Some(pr);
+                }
+            }
+            f
+        })
+        .collect();
+
+    let mut info_hash_v2: Option<String> = None;
+    for t in by_tag("i") {
+        if let Some(v) = t.get(1) {
+            let v = v.to_lowercase();
+            if let Some(rest) = v.strip_prefix("btmh:1220") {
+                if is_hex_len(rest, 64) {
+                    info_hash_v2 = Some(rest.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let model_type = if first("type").as_deref() == Some("dataset") {
+        ModelType::Dataset
+    } else {
+        ModelType::Model
+    };
+
+    let total_size = match first("size") {
+        Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<u64>().unwrap_or(0),
+        _ => files.iter().map(|f| f.size).sum(),
+    };
+
+    let web_seed_entries: Vec<WebSeed> = by_tag("webseed")
+        .iter()
+        .filter(|t| t.get(1).map(|s| !s.is_empty()).unwrap_or(false))
+        .map(|t| WebSeed {
+            url: t.get(1).cloned().unwrap(),
+            flat: t.get(2).map(|s| s == "flat").unwrap_or(false),
+        })
+        .collect();
+
+    let mut formats: Vec<String> = Vec::new();
+    for t in by_tag("format") {
+        if let Some(s) = t.get(1) {
+            let s = s.to_lowercase();
+            if !s.is_empty() && !formats.contains(&s) {
+                formats.push(s);
+            }
+        }
+    }
+    let mut trackers: Vec<String> = Vec::new();
+    for t in by_tag("tracker") {
+        if let Some(s) = t.get(1) {
+            if !s.is_empty() && !trackers.contains(s) {
+                trackers.push(s.clone());
+            }
+        }
+    }
+
+    Some(ParsedModelEvent {
+        event: event.clone(),
+        title,
+        model_id,
+        info_hash_hex: info_hash_hex.to_lowercase(),
+        info_hash_v2,
+        model_type,
+        revision: first("revision"),
+        upstream: first("upstream"),
+        formats,
+        total_size,
+        trackers,
+        license: first("license"),
+        architecture: first("architecture"),
+        quantization: first("quantization"),
+        params: first("params"),
+        files,
+        web_seeds: web_seed_entries.iter().map(|w| w.url.clone()).collect(),
+        web_seed_entries,
+        categories: by_tag("category")
+            .iter()
+            .filter_map(|t| t.get(1))
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect(),
+        description: event.content.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Format detection (file extensions → `format` tags / search facets)
+// ---------------------------------------------------------------------------
+
+fn format_by_ext(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "gguf" => "gguf",
+        "ggml" => "ggml",
+        "safetensors" => "safetensors",
+        "bin" => "bin",
+        "pt" | "pth" => "pytorch",
+        "ckpt" => "ckpt",
+        "onnx" => "onnx",
+        "h5" => "h5",
+        "keras" => "keras",
+        "tflite" => "tflite",
+        "msgpack" => "msgpack",
+        "mlmodel" => "coreml",
+        "npz" | "npy" => "numpy",
+        "parquet" => "parquet",
+        "arrow" => "arrow",
+        "jsonl" | "ndjson" => "jsonl",
+        "csv" => "csv",
+        "tsv" => "tsv",
+        "tar" => "tar",
+        "zip" => "zip",
+        "zst" => "zstd",
+        "txt" => "text",
+        "json" => "json",
+        _ => return None,
+    })
+}
+
+/// Formats that only count as payload in datasets (configs/docs in models).
+const DATASET_ONLY: &[&str] = &["json", "text", "tar", "zip", "zstd", "csv", "tsv", "jsonl"];
+const COMPRESSION: &[&str] = &["gz", "bz2", "xz", "zst", "lz4"];
+
+/// Derive format tags from file names (lowercase, de-duplicated, sorted).
+/// For models, metadata-ish formats (json/txt/archives/tables) are ignored.
+pub fn detect_formats(file_names: &[String], model_type: ModelType) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for full in file_names {
+        let base = full.rsplit('/').next().unwrap_or("").to_lowercase();
+        if base.starts_with('.') || base == "readme.md" {
+            continue;
+        }
+        let parts: Vec<&str> = base.split('.').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let mut ext = *parts.last().unwrap();
+        if COMPRESSION.contains(&ext) && parts.len() >= 3 {
+            if let Some(inner) = format_by_ext(parts[parts.len() - 2]) {
+                let _ = inner;
+                ext = parts[parts.len() - 2];
+            }
+        }
+        let Some(fmt) = format_by_ext(ext) else { continue };
+        if model_type == ModelType::Model && DATASET_ONLY.contains(&fmt) {
+            continue;
+        }
+        if !out.iter().any(|f| f == fmt) {
+            out.push(fmt.to_string());
+        }
+    }
+    out.sort();
+    out
+}
