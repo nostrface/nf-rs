@@ -53,6 +53,14 @@ pub enum CreationDate {
     At(i64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadStyle {
+    /// `[".pad", "<len>"]` (libtorrent default)
+    Bare,
+    /// `[".pad", "<n>-<len>"]` (PirateFace PACKING_SPEC v1)
+    Indexed,
+}
+
 #[derive(Debug)]
 pub struct HybridTorrentOptions {
     /// torrent name (directory name, or the file name for single-file)
@@ -72,6 +80,10 @@ pub struct HybridTorrentOptions {
     /// append a BEP-47 pad file after the final unaligned file in multi-file
     /// torrents (default true, libtorrent style)
     pub pad_last_file: bool,
+    /// BEP-47 pad path style (default Bare)
+    pub pad_style: PadStyle,
+    /// force multi-file `info.files` layout even for a 1-file torrent (PirateFace PACKING_SPEC v1)
+    pub force_multi_file: bool,
     /// also compute the whole-file SHA-256 for each file (same read pass)
     pub sha256: bool,
 }
@@ -89,6 +101,8 @@ impl Default for HybridTorrentOptions {
             creation_date: CreationDate::Now,
             private: false,
             pad_last_file: true,
+            pad_style: PadStyle::Bare,
+            force_multi_file: false,
             sha256: false,
         }
     }
@@ -207,7 +221,7 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
             return Err(format!("hybrid torrent: \"{}\" is both a file and a directory", f.path));
         }
     }
-    let single_file = options.files.len() == 1 && options.files[0].path == name;
+    let single_file = !options.force_multi_file && options.files.len() == 1 && options.files[0].path == name;
     let mut files: Vec<&HybridFileSource> = options.files.iter().collect();
     files.sort_by(|a, b| compare_torrent_paths(&a.path, &b.path));
 
@@ -220,6 +234,7 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
     let mut piece_layers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut v1_files: Vec<Bencodable> = Vec::new();
     let mut file_tree = Bencodable::Dict(Vec::new());
+    let mut pad_index: usize = 0;
 
     for (idx, f) in files.iter().enumerate() {
         let is_last = idx == files.len() - 1;
@@ -334,12 +349,17 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
             );
             v1_files.push(vf);
             if pad > 0 {
+                pad_index += 1;
+                let pad_name = match options.pad_style {
+                    PadStyle::Bare => pad.to_string(),
+                    PadStyle::Indexed => format!("{pad_index}-{pad}"),
+                };
                 let mut pf = Bencodable::Dict(Vec::new());
                 pf.set("attr", Bencodable::Str("p".into()));
                 pf.set("length", Bencodable::Int(pad as i64));
                 pf.set(
                     "path",
-                    Bencodable::List(vec![Bencodable::Str(".pad".into()), Bencodable::Str(pad.to_string())]),
+                    Bencodable::List(vec![Bencodable::Str(".pad".into()), Bencodable::Str(pad_name)]),
                 );
                 v1_files.push(pf);
             }
@@ -447,6 +467,16 @@ pub fn suggest_piece_length(total_bytes: usize) -> usize {
         pl *= 2;
     }
     pl
+}
+
+/// PirateFace PACKING_SPEC v1 piece length ladder: [256 KiB, 64 MiB] <= 2000 pieces.
+pub fn pirate_face_piece_length(total_bytes: u64) -> usize {
+    let mut pl: u64 = 256 * 1024;
+    let max_pl: u64 = 64 * 1024 * 1024;
+    while pl < max_pl && total_bytes / pl > 2000 {
+        pl *= 2;
+    }
+    pl as usize
 }
 
 /// Convenience: read a file from disk (re-exported for callers).

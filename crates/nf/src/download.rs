@@ -494,88 +494,109 @@ fn safe_join(dir: &Path, name: &str) -> Option<PathBuf> {
     Some(dir.join(name))
 }
 
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
-}
-
-/// Minimal plain-HTTP GET (offline build: no TLS, no peers). Sends
-/// `Range: bytes=<n>-` when a partial .part exists.
-fn http_get(url: &str, range_from: Option<u64>) -> Result<HttpResponse, String> {
+fn is_hf_host(url: &str) -> bool {
     let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| "https webseed not available in this offline build".to_string())?;
-    let (host_port, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("bad port in webseed {url}"))?),
-        None => (host_port, 80),
-    };
-    let addr = format!("{host}:{port}");
-    let mut stream = std::net::TcpStream::connect(&addr)
-        .map_err(|e| format!("connect {addr}: {e}"))?;
-    let mut req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: */*\r\n");
-    if let Some(n) = range_from {
-        req.push_str(&format!("Range: bytes={n}-\r\n"));
-    }
-    req.push_str("\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write request to {url}: {e}"))?;
-    let mut raw: Vec<u8> = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read response from {url}: {e}"))?;
-    let hdr_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| format!("malformed HTTP response for {url}"))?;
-    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("bad HTTP status line for {url}"))?;
-    Ok(HttpResponse {
-        status,
-        body: raw[hdr_end + 4..].to_vec(),
-    })
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or("");
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
+    host == "huggingface.co" || host == "hf.co"
 }
 
-/// Streaming download of one file with resume support and SHA-256 verified
-/// before the final rename (parity of downloadFile()). The destination is
-/// only created when the whole-file hash matches; a tampered body leaves no
-/// `.part` behind so the next mirror starts clean.
+fn hf_token_from_env() -> Option<String> {
+    std::env::var("HF_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+}
+
+/// Streaming HTTP(S) download of one file with `Range` resume support and
+/// incremental SHA-256 verification before atomic rename (constant ~64 KiB RAM
+/// regardless of file size). A tampered body leaves no `.part` behind so the
+/// next mirror starts clean.
 pub fn download_file_http(url: &str, dest: &Path, expected_sha256: &str) -> Result<HttpFileOutcome, String> {
+    use sha2::{Digest, Sha256};
+
     let mut part_os = dest.as_os_str().to_os_string();
     part_os.push(".part");
     let part = PathBuf::from(part_os);
     if let Some(parent) = part.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let existing = std::fs::read(&part).unwrap_or_default();
-    let existing_len = existing.len() as u64;
-    let resp = http_get(url, if existing_len > 0 { Some(existing_len) } else { None })?;
-    if resp.status != 200 && resp.status != 206 {
-        return Err(format!("HTTP {} for {url}", resp.status));
-    }
-    // Resume only when the server honoured the Range (206); a 200 restarts.
-    let resume = existing_len > 0 && resp.status == 206;
-    let mut full: Vec<u8> = if resume { existing } else { Vec::new() };
-    full.extend_from_slice(&resp.body);
+    let existing_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
 
-    // Hash the whole file (resumed prefix + new bytes) before renaming.
-    let actual = crate::util::sha256_hex_bytes(&full);
-    std::fs::write(&part, &full).map_err(|e| format!("write {}: {e}", part.display()))?;
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut req = agent
+        .get(url)
+        .header("Accept", "*/*")
+        .header("User-Agent", "nostrface-cli/0.2");
+    if existing_len > 0 {
+        req = req.header("Range", &format!("bytes={existing_len}-"));
+    }
+    if is_hf_host(url) {
+        if let Some(tok) = hf_token_from_env() {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+    }
+
+    let mut resp = req.call().map_err(|e| format!("http GET {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 && status != 206 {
+        return Err(format!("HTTP {status} for {url}"));
+    }
+
+    // Resume only when the server honoured Range (206); a 200 restarts cleanly.
+    let resume = existing_len > 0 && status == 206;
+    let mut hasher = Sha256::new();
+    let mut total_size: u64 = 0;
+
+    if resume {
+        let mut prev = std::fs::File::open(&part).map_err(|e| format!("open {}: {e}", part.display()))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = prev.read(&mut buf).map_err(|e| format!("read {}: {e}", part.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total_size += n as u64;
+        }
+    }
+
+    let mut out = if resume {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .map_err(|e| format!("open append {}: {e}", part.display()))?
+    } else {
+        std::fs::File::create(&part).map_err(|e| format!("create {}: {e}", part.display()))?
+    };
+
+    let mut reader = resp.body_mut().as_reader();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("read {url}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n]).map_err(|e| format!("write {}: {e}", part.display()))?;
+        hasher.update(&buf[..n]);
+        total_size += n as u64;
+    }
+    out.flush().map_err(|e| format!("flush {}: {e}", part.display()))?;
+    drop(out);
+
+    let actual = hex::encode(hasher.finalize());
     if actual == expected_sha256.to_lowercase() {
         std::fs::rename(&part, dest).map_err(|e| format!("rename to {}: {e}", dest.display()))?;
-        Ok(HttpFileOutcome { verified: true, size: full.len() as u64 })
+        Ok(HttpFileOutcome { verified: true, size: total_size })
     } else {
         let _ = std::fs::remove_file(&part);
-        Ok(HttpFileOutcome { verified: false, size: full.len() as u64 })
+        Ok(HttpFileOutcome { verified: false, size: total_size })
     }
 }
 

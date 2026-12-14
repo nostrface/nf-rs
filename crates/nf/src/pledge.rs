@@ -1047,40 +1047,29 @@ pub fn run_pledge(
     Ok(0)
 }
 
-/// Default stats fetch: plain HTTP GET only (https is not available in this
-/// offline build); returns an empty value on failure so pledge degrades to
-/// "no archives planned" exactly like the TS catch path.
+/// Default stats fetch over HTTP or HTTPS (rustls); returns an error on
+/// failure so pledge degrades gracefully to local cross-seeding.
 pub fn default_fetch_json(url: &str) -> Result<Value, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| "https fetch not available in this offline build".to_string())?;
-    let (host_port, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
-        None => (host_port, 80),
-    };
-    use std::io::{Read, Write};
-    let addr = format!("{host}:{port}");
-    let mut stream = std::net::TcpStream::connect(&addr)
-        .map_err(|e| format!("connect {addr}: {e}"))?;
-    let req = format!(
-        "GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: application/json\r\nUser-Agent: nostrface-cli/0.2\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write request: {e}"))?;
-    let mut body = Vec::new();
-    stream
-        .read_to_end(&mut body)
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut resp = agent
+        .get(url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "nostrface-cli/0.2")
+        .call()
+        .map_err(|e| format!("fetch {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    if status < 200 || status >= 300 {
+        return Err(format!("HTTP {status} fetching {url}"));
+    }
+    let body = resp
+        .body_mut()
+        .read_to_vec()
         .map_err(|e| format!("read response: {e}"))?;
-    let body = match body.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(i) => &body[i + 4..],
-        None => &body,
-    };
-    serde_json::from_slice(body).map_err(|e| format!("parse stats json: {e}").into())
+    serde_json::from_slice(&body).map_err(|e| format!("parse stats json: {e}"))
 }
 
 /// Convenience wrapper used by the cross-seed handoff.

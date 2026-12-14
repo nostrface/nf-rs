@@ -136,6 +136,7 @@ fn fixture(
         private: false,
         pad_last_file: pad_last,
         sha256: true,
+        ..Default::default()
     })
     .expect("create torrent");
     let info_hash = torrent.info_hash_v1.clone();

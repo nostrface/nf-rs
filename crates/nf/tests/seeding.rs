@@ -103,6 +103,7 @@ fn build_single_file_torrent(name: &str, content: &[u8]) -> (Vec<u8>, String) {
         private: false,
         pad_last_file: false,
         sha256: true,
+        ..Default::default()
     })
     .expect("create torrent");
     (torrent.torrent.clone(), torrent.info_hash_v1)

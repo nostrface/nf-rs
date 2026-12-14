@@ -191,8 +191,10 @@ fn serve_conn(
     let path = req_line.split_whitespace().nth(1).unwrap_or("");
     let mut range: Option<String> = None;
     for l in lines {
-        if let Some(rest) = l.strip_prefix("Range: ") {
-            range = Some(rest.trim().to_string());
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                range = Some(v.trim().to_string());
+            }
         }
     }
     log.lock().unwrap().push((path.to_string(), range.clone()));

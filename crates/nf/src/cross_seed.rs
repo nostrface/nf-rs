@@ -134,6 +134,16 @@ pub fn discover_default_scan_roots() -> Vec<ScanRoot> {
         dir: ms_base.join("hub").to_string_lossy().to_string(),
     });
 
+    // OpenAgents model store
+    candidates.push(ScanRoot {
+        kind: "openagents".into(),
+        dir: Path::new(&home)
+            .join(".openagents")
+            .join("models")
+            .to_string_lossy()
+            .to_string(),
+    });
+
     dedupe_existing(candidates)
 }
 
@@ -637,6 +647,7 @@ fn rebuild_torrent(
         private: false,
         pad_last_file: true,
         sha256: false,
+        ..Default::default()
     })
 }
 

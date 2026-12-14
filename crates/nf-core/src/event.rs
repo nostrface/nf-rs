@@ -4,10 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use k256::schnorr::{
-    signature::{Signer, Verifier},
-    SigningKey, VerifyingKey,
-};
+use k256::schnorr::{SigningKey, VerifyingKey};
 
 /// 32-byte hex pubkey for a secret scalar (BIP-340 x-only).
 pub fn pubkey_from_secret(secret_key: &[u8; 32]) -> String {
@@ -15,14 +12,20 @@ pub fn pubkey_from_secret(secret_key: &[u8; 32]) -> String {
     hex::encode(sk.verifying_key().to_bytes())
 }
 
-/// Schnorr-sign the the id bytes (BIP-340), 64-byte hex.
-pub fn sign_id(secret_key: &[u8; 32], msg: &[u8]) -> String {
+/// Schnorr-sign a raw 32-byte NIP-01 event id (BIP-340 without double-hashing), 64-byte hex.
+pub fn sign_id(secret_key: &[u8; 32], id_bytes: &[u8]) -> String {
     let sk = SigningKey::from_bytes(secret_key.as_slice()).expect("secret key is a valid scalar");
-    hex::encode(sk.sign(msg).to_bytes())
+    let mut aux_rand = [0u8; 32];
+    let _ = getrandom::fill(&mut aux_rand);
+    hex::encode(
+        sk.sign_raw(id_bytes, &aux_rand)
+            .expect("BIP-340 sign_raw cannot fail for valid 32-byte id")
+            .to_bytes(),
+    )
 }
 
-/// Verify a BIP-340 signature over `msg` by the hex pubkey.
-pub fn verify_sig(pubkey_hex: &str, msg: &[u8], sig_hex: &str) -> bool {
+/// Verify a BIP-340 Schnorr signature over a raw 32-byte NIP-01 event id.
+pub fn verify_sig(pubkey_hex: &str, id_bytes: &[u8], sig_hex: &str) -> bool {
     let Ok(pk_bytes) = hex::decode(pubkey_hex) else {
         return false;
     };
@@ -35,7 +38,7 @@ pub fn verify_sig(pubkey_hex: &str, msg: &[u8], sig_hex: &str) -> bool {
     let Ok(sig) = k256::schnorr::Signature::try_from(sig_bytes.as_slice()) else {
         return false;
     };
-    vk.verify(msg, &sig).is_ok()
+    vk.verify_raw(id_bytes, &sig).is_ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +91,8 @@ pub fn compute_event_id(
 pub fn finalize_event(template: &EventTemplate, secret_key: &[u8; 32]) -> Event {
     let pubkey = pubkey_from_secret(secret_key);
     let id = compute_event_id(&pubkey, template.created_at, template.kind, &template.tags, &template.content);
-    let sig = sign_id(secret_key, id.as_bytes());
+    let id_bytes = hex::decode(&id).expect("sha256 hex is valid");
+    let sig = sign_id(secret_key, &id_bytes);
     Event {
         id,
         pubkey,
@@ -101,15 +105,20 @@ pub fn finalize_event(template: &EventTemplate, secret_key: &[u8; 32]) -> Event 
 }
 
 /// Strict nostr-tools `verifyEvent` parity: the id must match the
-/// serialization of the fields, and the Schnorr signature must verify
-/// against the pubkey. Tampered fields are rejected because the id is
-/// recomputed over the (mutated) fields.
+/// serialization of the fields, and the BIP-340 Schnorr signature must verify
+/// directly over the raw 32-byte event id.
 pub fn verify_event(event: &Event) -> bool {
     let expected = compute_event_id(&event.pubkey, event.created_at, event.kind, &event.tags, &event.content);
     if expected != event.id {
         return false;
     }
-    verify_sig(&event.pubkey, event.id.as_bytes(), &event.sig)
+    let Ok(id_bytes) = hex::decode(&event.id) else {
+        return false;
+    };
+    if id_bytes.len() != 32 {
+        return false;
+    }
+    verify_sig(&event.pubkey, &id_bytes, &event.sig)
 }
 
 #[cfg(test)]

@@ -254,7 +254,8 @@ fn connect_error_when_relay_unreachable() {
 }
 
 #[test]
-fn wss_rejected() {
-    let pool = RelayPool::new(vec!["wss://relay.example/".into()], None);
-    assert!(pool.connect().is_err());
+fn unsupported_scheme_rejected() {
+    let pool = RelayPool::new(vec!["http://relay.example/".into()], None);
+    let err = pool.connect().unwrap_err();
+    assert!(err.contains("unsupported scheme"), "{err}");
 }

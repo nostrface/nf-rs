@@ -448,6 +448,7 @@ pub fn run_seed_hf_cache(
                 private: false,
                 pad_last_file: true,
                 sha256: true,
+                ..Default::default()
             },
         )?;
         let nsec = input.nsec.clone().unwrap_or_default();

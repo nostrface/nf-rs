@@ -129,6 +129,7 @@ fn cache_fixture(name: &str, revision: &str, size: usize) -> CacheFixture {
         private: false,
         pad_last_file: false,
         sha256: true,
+        ..Default::default()
     })
     .expect("create torrent");
 

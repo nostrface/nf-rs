@@ -120,6 +120,7 @@ fn fixture(store: &Path, name: &str, size: usize) -> Fixture {
         private: false,
         pad_last_file: true,
         sha256: false,
+        ..Default::default()
     })
     .expect("create torrent");
     std::fs::write(
@@ -469,6 +470,7 @@ fn cross_seed_watch_adopted_emits_line() {
             private: false,
             pad_last_file: true,
             sha256: false,
+            ..Default::default()
         })
         .expect("torrent");
         let info_hash = torrent.info_hash_v1.clone();

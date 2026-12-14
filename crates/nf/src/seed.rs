@@ -136,6 +136,8 @@ fn build_hybrid(
     name: &str,
     piece_length: usize,
     pad_last: bool,
+    pad_style: nf_core::hybrid::PadStyle,
+    force_multi_file: bool,
     files: &[RebuildFile],
     sha256: bool,
 ) -> Result<nf_core::hybrid::HybridTorrent, String> {
@@ -158,6 +160,8 @@ fn build_hybrid(
         creation_date: nf_core::hybrid::CreationDate::Omit,
         private: false,
         pad_last_file: pad_last,
+        pad_style,
+        force_multi_file,
         sha256,
     })
 }
@@ -239,11 +243,18 @@ pub fn match_torrent(
         return Err("seed: event lists no files".into());
     }
     let total: u64 = files.iter().map(|f| f.len).sum();
-    let is_openface = p
-        .categories
+    let is_pirateface = p
+        .trackers
         .iter()
-        .any(|c| c.to_lowercase() == "openface")
-        || (p.info_hash_v2.is_some() && p.revision.is_some());
+        .any(|t| t.to_ascii_lowercase().contains("pirateface"))
+        || p.categories
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("pirateface"));
+    let is_openface = !is_pirateface
+        && (p.categories
+            .iter()
+            .any(|c| c.to_lowercase() == "openface")
+            || (p.info_hash_v2.is_some() && p.revision.is_some()));
 
     let mut attempts: Vec<(usize, bool)> = Vec::new();
     let mut seen: Vec<(usize, bool)> = Vec::new();
@@ -256,13 +267,19 @@ pub fn match_torrent(
     if let Some(pl) = opts.piece_length {
         add_attempt(pl as usize, !is_openface, &mut attempts, &mut seen);
         add_attempt(pl as usize, is_openface, &mut attempts, &mut seen);
+    } else if is_pirateface {
+        add_attempt(nf_core::hybrid::pirate_face_piece_length(total), files.len() > 1, &mut attempts, &mut seen);
+        add_attempt(nf_core::hybrid::suggest_piece_length(total as usize), true, &mut attempts, &mut seen);
+        add_attempt(open_face_piece_length(total), false, &mut attempts, &mut seen);
     } else if is_openface {
         add_attempt(open_face_piece_length(total), false, &mut attempts, &mut seen);
+        add_attempt(nf_core::hybrid::pirate_face_piece_length(total), files.len() > 1, &mut attempts, &mut seen);
         add_attempt(nf_core::hybrid::suggest_piece_length(total as usize), true, &mut attempts, &mut seen);
         add_attempt(open_face_piece_length(total), true, &mut attempts, &mut seen);
         add_attempt(nf_core::hybrid::suggest_piece_length(total as usize), false, &mut attempts, &mut seen);
     } else {
         add_attempt(nf_core::hybrid::suggest_piece_length(total as usize), true, &mut attempts, &mut seen);
+        add_attempt(nf_core::hybrid::pirate_face_piece_length(total), files.len() > 1, &mut attempts, &mut seen);
         add_attempt(open_face_piece_length(total), false, &mut attempts, &mut seen);
     }
     let names = name_candidates(dir, p, opts.name.as_deref());
@@ -272,7 +289,15 @@ pub fn match_torrent(
 
     for (piece_length, pad_last) in attempts {
         // probe with sha256=true for the trust check
-        let probe = build_hybrid(&names[0], piece_length, pad_last, &files, true)?;
+        let probe = build_hybrid(
+            &names[0],
+            piece_length,
+            pad_last,
+            nf_core::hybrid::PadStyle::Bare,
+            false,
+            &files,
+            true,
+        )?;
         let mut bad: Vec<String> = Vec::new();
         for bf in &probe.files {
             let ev = p.files.iter().find(|f| f.name == bf.path);
@@ -294,24 +319,33 @@ pub fn match_torrent(
         }
         let single = probe.single_file;
         if !single {
-            // multi-file layout: swap names in the info dict
-            for name in &names {
-                let built = build_hybrid(name, piece_length, pad_last, &files, false)?;
-                tried.push(format!(
-                    "rebuild name=\"{name}\" pieceLength={piece_length} padLast={pad_last} → {}",
-                    built.info_hash_v1
-                ));
-                if built.info_hash_v1 == want {
-                    return Ok((
-                        Some(MatchedTorrent {
-                            torrent: built.torrent,
-                            matched_by: "rebuild",
-                            name: Some(name.clone()),
-                            piece_length: Some(piece_length as u32),
-                            source: None,
-                        }),
-                        tried,
+            let mut pad_styles = vec![("bare", nf_core::hybrid::PadStyle::Bare)];
+            if pad_last && files.len() > 1 {
+                if is_pirateface {
+                    pad_styles.insert(0, ("indexed", nf_core::hybrid::PadStyle::Indexed));
+                } else {
+                    pad_styles.push(("indexed", nf_core::hybrid::PadStyle::Indexed));
+                }
+            }
+            for (style_label, style) in pad_styles {
+                for name in &names {
+                    let built = build_hybrid(name, piece_length, pad_last, style, false, &files, false)?;
+                    tried.push(format!(
+                        "rebuild name=\"{name}\" pieceLength={piece_length} padLast={pad_last} padStyle={style_label} → {}",
+                        built.info_hash_v1
                     ));
+                    if built.info_hash_v1 == want {
+                        return Ok((
+                            Some(MatchedTorrent {
+                                torrent: built.torrent,
+                                matched_by: "rebuild",
+                                name: Some(name.clone()),
+                                piece_length: Some(piece_length as u32),
+                                source: None,
+                            }),
+                            tried,
+                        ));
+                    }
                 }
             }
         } else {
@@ -332,25 +366,63 @@ pub fn match_torrent(
                 ));
             }
         }
-        // one file published from a directory → multi-file layout with a
-        // directory name; one file named like the torrent → single-file layout
-        if files.len() == 1 && !single {
-            let built = build_hybrid(&files[0].rel, piece_length, pad_last, &files, false)?;
-            tried.push(format!(
-                "rebuild single-file \"{}\" pieceLength={piece_length} → {}",
-                files[0].rel, built.info_hash_v1
-            ));
-            if built.info_hash_v1 == want {
-                return Ok((
-                    Some(MatchedTorrent {
-                        torrent: built.torrent,
-                        matched_by: "rebuild",
-                        name: Some(files[0].rel.clone()),
-                        piece_length: Some(piece_length as u32),
-                        source: None,
-                    }),
-                    tried,
+        // Single-file edge cases: libtorrent single-file OR PirateFace 1-file multi-file (no pad)
+        if files.len() == 1 {
+            if !single {
+                let built = build_hybrid(
+                    &files[0].rel,
+                    piece_length,
+                    pad_last,
+                    nf_core::hybrid::PadStyle::Bare,
+                    false,
+                    &files,
+                    false,
+                )?;
+                tried.push(format!(
+                    "rebuild single-file \"{}\" pieceLength={piece_length} → {}",
+                    files[0].rel, built.info_hash_v1
                 ));
+                if built.info_hash_v1 == want {
+                    return Ok((
+                        Some(MatchedTorrent {
+                            torrent: built.torrent,
+                            matched_by: "rebuild",
+                            name: Some(files[0].rel.clone()),
+                            piece_length: Some(piece_length as u32),
+                            source: None,
+                        }),
+                        tried,
+                    ));
+                }
+            }
+            if single || pad_last {
+                for name in &names {
+                    let built = build_hybrid(
+                        name,
+                        piece_length,
+                        false,
+                        nf_core::hybrid::PadStyle::Bare,
+                        true,
+                        &files,
+                        false,
+                    )?;
+                    tried.push(format!(
+                        "rebuild multi-1file \"{name}\" pieceLength={piece_length} → {}",
+                        built.info_hash_v1
+                    ));
+                    if built.info_hash_v1 == want {
+                        return Ok((
+                            Some(MatchedTorrent {
+                                torrent: built.torrent,
+                                matched_by: "rebuild",
+                                name: Some(name.clone()),
+                                piece_length: Some(piece_length as u32),
+                                source: None,
+                            }),
+                            tried,
+                        ));
+                    }
+                }
             }
         }
     }

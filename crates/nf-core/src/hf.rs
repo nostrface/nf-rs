@@ -16,8 +16,6 @@
 //! (enough for the mocked local server used by the tests and by operators
 //! behind a local mirror); the endpoint can be overridden for testing.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -437,90 +435,39 @@ pub fn to_publish_input(imp: &HfImport, description: Option<String>, created_at:
 }
 
 // ---------------------------------------------------------------------------
-// Minimal HTTP client (plain HTTP/1.1 over TCP; enough for the mocked
-// local endpoint used by tests and and local mirrors).
+// HTTP(S) client via ureq + rustls (supports https://huggingface.co & local http://)
 // ---------------------------------------------------------------------------
 
-fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
-    let rest = url.strip_prefix("http://").ok_or("hf: only http:// endpoints are supported (no TLS in this build)")?;
-    let (hostport, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "hf: bad port")?),
-        None => (hostport.to_string(), 80),
-    };
-    Ok((host, port, format!("/{path}")))
-}
-
-/// GET a JSON document; returns (body, Link header). Non-200 → Err.
+/// GET a JSON document over HTTP or HTTPS; returns (body, Link header). Non-200 → Err.
 pub fn http_get_json(url: &str, token: Option<&str>, timeout_ms: u64) -> Result<(Value, Option<String>), String> {
-    let (host, port, path) = parse_http_url(url)?;
-    let addr: SocketAddr = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| format!("hf connect error: {e}"))?
-        .next()
-        .ok_or("hf connect error: no addresses")?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms))
-        .map_err(|e| format!("hf connect error: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_millis(timeout_ms))).map_err(|e| e.to_string())?;
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n");
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(timeout_ms)))
+        .http_status_as_error(false)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut req = agent
+        .get(url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "nostrface-cli/0.2");
     if let Some(t) = token {
-        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| format!("hf request error: {e}"))?;
-
-    // read headers
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    let header_end = loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break None,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
-                }
-                if raw.len() > 256 * 1024 {
-                    break None;
-                }
-            }
-            Err(e) => return Err(format!("hf response error: {e}")),
-        }
-    };
-    let (head, body_start) = match header_end {
-        Some(end) => (&raw[..end], end),
-        None => return Err("hf response: malformed headers".to_string()),
-    };
-    let head_str = String::from_utf8_lossy(head);
-    let mut lines = head_str.lines();
-    let status_line = lines.next().ok_or("hf response: empty")?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let mut link_header: Option<String> = None;
-    for line in lines {
-        let lower = line.to_lowercase();
-        if let Some(v) = lower.strip_prefix("link:") {
-            link_header = Some(v.trim().to_string());
+        if !t.is_empty() {
+            req = req.header("Authorization", &format!("Bearer {t}"));
         }
     }
-    let mut body = raw[body_start..].to_vec();
-    // read the rest
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => body.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-    }
-    if status == 0 {
-        return Err("hf response: empty status".to_string());
-    }
+    let mut resp = req.call().map_err(|e| format!("hf request error: {e}"))?;
+    let status = resp.status().as_u16();
+    let link_header = resp
+        .headers()
+        .get("link")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
     if status != 200 {
         return Err(format!("hf response: HTTP {status}"));
     }
+    let body = resp
+        .body_mut()
+        .read_to_vec()
+        .map_err(|e| format!("hf response error: {e}"))?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| format!("hf response: bad JSON: {e}"))?;
     Ok((v, link_header))
 }

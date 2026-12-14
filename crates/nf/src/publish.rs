@@ -185,6 +185,7 @@ pub fn run_publish(
         private: crate::args::has_flag(args, "private"),
         pad_last_file: true,
         sha256: true,
+        ..Default::default()
     };
     let torrent = nf_core::hybrid::create_hybrid_torrent(&options)
         .map_err(|e| format!("publish: {e}"))?;
