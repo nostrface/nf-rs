@@ -87,6 +87,8 @@ pub struct Engine {
     /// Aggregate upload throttle shared by every seeding session of this
     /// engine (parity of the client-level `uploadLimit` in webtorrent.ts:99).
     pub throttle: Arc<SharedThrottle>,
+    /// Shared production librqbit P2P session (lazily initialized for live swarms).
+    rqbit: Arc<std::sync::Mutex<Option<Arc<crate::rqbit_engine::RqbitEngine>>>>,
 }
 
 /// Aggregate bytes/sec throttle shared across concurrent seeding sessions.
@@ -139,6 +141,7 @@ pub fn load_engine(opts: &EngineOptions) -> Result<Engine, String> {
             start: Instant::now(),
             limit: opts.upload_limit.filter(|l| *l > 0),
         }),
+        rqbit: Arc::new(std::sync::Mutex::new(None)),
     })
 }
 
@@ -421,23 +424,61 @@ impl Engine {
             session_uploaded,
             stop,
             joiner: Some(joiner),
+            rqbit_handle: None,
+        })
+    }
+
+    /// Start a real public-swarm seeding session powered by `librqbit` 9.x
+    /// (TCP + uTP + BEP-5 DHT + trackers + virtual BEP-47 `.pad/*` + rate caps).
+    pub fn start_seed_rqbit(
+        &self,
+        info_hash_hex: &str,
+        torrent_bytes: Vec<u8>,
+        dir: &std::path::Path,
+        trackers: Vec<String>,
+    ) -> Result<SeedHandle, String> {
+        let eng = {
+            let mut guard = self.rqbit.lock().unwrap();
+            if let Some(existing) = guard.as_ref() {
+                Arc::clone(existing)
+            } else {
+                let opts = crate::rqbit_engine::RqbitEngineOptions::from(&self.opts);
+                let created = Arc::new(crate::rqbit_engine::RqbitEngine::new(dir.to_path_buf(), opts)?);
+                *guard = Some(Arc::clone(&created));
+                created
+            }
+        };
+        let rq = eng.seed_torrent(torrent_bytes, dir, trackers)?;
+        let total_size = rq.total_bytes();
+        Ok(SeedHandle {
+            info_hash_hex: info_hash_hex.to_string(),
+            total_size,
+            session_uploaded: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(AtomicBool::new(false)),
+            joiner: None,
+            rqbit_handle: Some(rq),
         })
     }
 }
 
-/// Handle of a running disk-based seeding session.
+/// Handle of a running disk-based seeding session (loopback mock OR real librqbit).
 pub struct SeedHandle {
     pub info_hash_hex: String,
     pub total_size: u64,
     session_uploaded: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     joiner: Option<std::thread::JoinHandle<Result<(), String>>>,
+    rqbit_handle: Option<crate::rqbit_engine::RqbitSeedHandle>,
 }
 
 impl SeedHandle {
     /// Bytes this session has measured up to now.
     pub fn uploaded(&self) -> u64 {
-        self.session_uploaded.load(Ordering::Relaxed)
+        if let Some(rq) = &self.rqbit_handle {
+            rq.uploaded_bytes()
+        } else {
+            self.session_uploaded.load(Ordering::Relaxed)
+        }
     }
 
     /// Ask the session to stop accepting/serving peers.
@@ -447,6 +488,16 @@ impl SeedHandle {
 
     /// Join the session thread and report its stats.
     pub fn join(mut self) -> Result<SeedStats, String> {
+        if let Some(rq) = self.rqbit_handle.take() {
+            let uploaded = rq.uploaded_bytes();
+            let ratio = rq.ratio();
+            let seeded_ms = rq.elapsed_ms();
+            return Ok(SeedStats {
+                uploaded,
+                ratio,
+                seeded_ms,
+            });
+        }
         let joiner = self.joiner.take().expect("join once");
         let uploaded = self.session_uploaded.load(Ordering::Relaxed);
         let ratio = if self.total_size > 0 {

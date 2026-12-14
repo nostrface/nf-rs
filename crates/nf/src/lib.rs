@@ -10,6 +10,7 @@ pub mod import;
 pub mod pledge;
 pub mod publish;
 pub mod relay;
+pub mod rqbit_engine;
 pub mod scrape;
 pub mod search;
 pub mod seed;

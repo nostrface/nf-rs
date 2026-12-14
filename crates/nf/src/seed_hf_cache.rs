@@ -302,7 +302,7 @@ pub fn run_seed_hf_cache(
     let trackers_for_publish = resolve_publish_trackers(input);
     let mut results: Vec<Value> = Vec::new();
     // (snapshot, infoHash, p2p files, trackers)
-    let mut to_seed: Vec<(HfSnapshot, String, Vec<P2pFile>, Vec<String>)> = Vec::new();
+    let mut to_seed: Vec<(HfSnapshot, String, Vec<P2pFile>, Vec<String>, Vec<u8>)> = Vec::new();
 
     for snap in &snapshots {
         let matched = pick_matching_event(snap, &events);
@@ -324,7 +324,7 @@ pub fn run_seed_hf_cache(
             }
             let match_opts = crate::seed::MatchOptions::default();
             match crate::seed::match_torrent(&snap.snapshot_dir, m, &match_opts) {
-                Ok((Some(_), _)) => {
+                Ok((Some(mt), _)) => {
                     let mut trackers: Vec<String> = Vec::new();
                     for t in m.trackers.iter().chain(input.trackers.iter()) {
                         let s = t.trim();
@@ -341,7 +341,7 @@ pub fn run_seed_hf_cache(
                             sha256: f.sha256.clone().unwrap_or_default(),
                         })
                         .collect();
-                    to_seed.push((snap.clone(), m.info_hash_hex.clone(), files, trackers));
+                    to_seed.push((snap.clone(), m.info_hash_hex.clone(), files, trackers, mt.torrent));
                     results.push(json!({
                         "modelId": snap.model_id,
                         "type": snap.model_type,
@@ -514,7 +514,13 @@ pub fn run_seed_hf_cache(
                 sha256: f.sha256.clone().unwrap_or_default(),
             })
             .collect();
-        to_seed.push((snap.clone(), built.info_hash_v1.clone(), files, trackers_for_publish.clone()));
+        to_seed.push((
+            snap.clone(),
+            built.info_hash_v1.clone(),
+            files,
+            trackers_for_publish.clone(),
+            built.torrent.clone(),
+        ));
         results.push(json!({
             "modelId": snap.model_id,
             "type": snap.model_type,
@@ -562,13 +568,28 @@ pub fn run_seed_hf_cache(
 
     let mut sessions = Vec::new();
     let base_port = engine.opts.torrent_port.unwrap_or(0);
-    for (snap, info_hash, files, _trackers) in &to_seed {
+    for (snap, info_hash, files, trackers, torrent_bytes) in &to_seed {
         let paths: Vec<PathBuf> = files.iter().map(|f| snap.snapshot_dir.join(&f.name)).collect();
-        let port = base_port.wrapping_add(sessions.len() as u32) as u16;
-        let mut handle = engine.start_seed_dir(info_hash, files, &paths, port);
-        if handle.is_err() && port != 0 {
-            handle = engine.start_seed_dir(info_hash, files, &paths, 0);
-        }
+        let handle = if !crate::rqbit_engine::is_loopback_test_mode(
+            trackers,
+            &input.relays,
+            engine.opts.dht,
+        ) && !torrent_bytes.is_empty()
+        {
+            engine.start_seed_rqbit(
+                info_hash,
+                torrent_bytes.clone(),
+                &snap.snapshot_dir,
+                trackers.clone(),
+            )
+        } else {
+            let port = base_port.wrapping_add(sessions.len() as u32) as u16;
+            let mut h = engine.start_seed_dir(info_hash, files, &paths, port);
+            if h.is_err() && port != 0 {
+                h = engine.start_seed_dir(info_hash, files, &paths, 0);
+            }
+            h
+        };
         if let Ok(h) = handle {
             sessions.push(h);
         }
@@ -609,7 +630,7 @@ pub fn run_seed_hf_cache(
     // seed-hf-cache.ts:577-581.
     let started = Instant::now();
     let n_swarm = sessions.len();
-    let total_size: u64 = to_seed.iter().map(|(snap, _, _, _)| snap.total_size).sum();
+    let total_size: u64 = to_seed.iter().map(|(snap, _, _, _, _)| snap.total_size).sum();
     let deadline = match input.policy.as_ref().and_then(|p| p.time_ms) {
         Some(t) => Some(started + Duration::from_millis(t)),
         None => std::env::var("NF_SEED_MAX_MS")

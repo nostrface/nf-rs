@@ -118,6 +118,7 @@ pub fn run_download(
     let mut p2p_peers: usize = 0;
     // verified bytes from peers for the files that published a sha256 tag
     let mut p2p_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut p2p_disk_mode = false;
 
     let hashable: Vec<engine::P2pFile> = parsed
         .files
@@ -140,19 +141,61 @@ pub fn run_download(
                     &input.trackers,
                     input.no_default_trackers,
                 );
-                match eng.fetch(
-                    &parsed.info_hash_hex,
+                if crate::rqbit_engine::is_loopback_test_mode(
                     &plan.trackers,
-                    &hashable,
-                    input.peer_timeout_ms,
+                    &input.relays,
+                    input.engine_options.dht,
                 ) {
-                    Ok(res) => {
-                        p2p_used = true;
-                        p2p_downloaded = res.downloaded;
-                        p2p_peers = res.peers;
-                        p2p_bytes = res.bytes;
+                    match eng.fetch(
+                        &parsed.info_hash_hex,
+                        &plan.trackers,
+                        &hashable,
+                        input.peer_timeout_ms,
+                    ) {
+                        Ok(res) => {
+                            p2p_used = true;
+                            p2p_downloaded = res.downloaded;
+                            p2p_peers = res.peers;
+                            p2p_bytes = res.bytes;
+                        }
+                        Err(e) => p2p_reason = Some(e),
                     }
-                    Err(e) => p2p_reason = Some(e),
+                } else if let Some(magnet) = crate::search::parsed_event_json(&parsed)
+                    .get("magnet")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                {
+                    let meta_timeout = std::time::Duration::from_millis(
+                        input.peer_timeout_ms.unwrap_or(if parsed.web_seeds.is_empty() { 30_000 } else { 15_000 }),
+                    );
+                    let stall_timeout = std::time::Duration::from_millis(
+                        input.stall_timeout_ms.unwrap_or(45_000),
+                    );
+                    let rq_opts = crate::rqbit_engine::RqbitEngineOptions::from(&input.engine_options);
+                    match crate::rqbit_engine::RqbitEngine::new(dir.to_path_buf(), rq_opts) {
+                        Ok(rq) => {
+                            match rq.fetch_torrent(
+                                crate::rqbit_engine::RqbitSource::Magnet(magnet),
+                                dir,
+                                plan.trackers.clone(),
+                                vec![],
+                                meta_timeout,
+                                stall_timeout,
+                            ) {
+                                Ok(res) => {
+                                    p2p_used = res.complete || res.downloaded > 0;
+                                    p2p_disk_mode = true;
+                                    p2p_downloaded = res.downloaded;
+                                    if !res.complete {
+                                        p2p_reason = res.reason;
+                                    }
+                                }
+                                Err(e) => p2p_reason = Some(e),
+                            }
+                            rq.shutdown();
+                        }
+                        Err(e) => engine_err = Some(e),
+                    }
                 }
             }
             Err(e) => engine_err = Some(e),
@@ -193,7 +236,29 @@ pub fn run_download(
             results.push(json!({"name": f.name, "status": "no-hash-published"}));
             continue;
         };
-        // peers-first: use the engine-verified bytes when available
+        // peers-first (librqbit disk path): check verified bytes already landed on disk
+        if p2p_disk_mode {
+            if let Some(dest) = safe_join(dir, &f.name) {
+                if let Ok(meta) = std::fs::metadata(&dest) {
+                    if meta.is_file() {
+                        if let Ok(actual) = nf_core::verify::sha256_file(dest.to_string_lossy().as_ref()) {
+                            if actual == expected.to_lowercase() {
+                                results.push(json!({
+                                    "name": f.name,
+                                    "status": "verified",
+                                    "size": meta.len(),
+                                    "expected": expected,
+                                    "url": null,
+                                    "source": "p2p",
+                                }));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // peers-first (in-memory loopback wire): use the engine-verified bytes when available
         if p2p_used && hashable_idx < p2p_bytes.len() {
             let bytes = &p2p_bytes[hashable_idx];
             hashable_idx += 1;
@@ -332,12 +397,16 @@ pub fn run_download(
     // rebuilt from disk (download.ts:573-597).
     let p2p_session = input.seed.is_some() && p2p_used && !p2p_bytes.is_empty();
     let mut webseed_session = false;
+    let mut matched_torrent_bytes: Option<Vec<u8>> = None;
     if input.seed.is_some() && !p2p_session && all_ok {
         match load_engine(&input.engine_options) {
             Ok(_) => {
                 let opts = crate::seed::MatchOptions::default();
                 match crate::seed::match_torrent(dir, &parsed, &opts) {
-                    Ok((Some(_), _)) => webseed_session = true,
+                    Ok((Some(m), _)) => {
+                        webseed_session = true;
+                        matched_torrent_bytes = Some(m.torrent);
+                    }
                     Ok((None, _)) => warnings.push(format!(
                         "cannot seed: torrent metadata unavailable; run `nf seed {} --id {}` with --torrent or --piece-length",
                         dir.display(),
@@ -397,7 +466,31 @@ pub fn run_download(
                         })
                         .collect();
                     let paths: Vec<PathBuf> = parsed.files.iter().map(|f| dir.join(&f.name)).collect();
-                    match eng.start_seed_dir(&parsed.info_hash_hex.to_lowercase(), &files, &paths, port) {
+                    let plan = engine::plan_sources(
+                        &input.engine_options,
+                        &parsed.trackers,
+                        &input.trackers,
+                        input.no_default_trackers,
+                    );
+                    let handle_res = if !crate::rqbit_engine::is_loopback_test_mode(
+                        &plan.trackers,
+                        &input.relays,
+                        eng.opts.dht,
+                    ) {
+                        if let Some(tbytes) = matched_torrent_bytes.take() {
+                            eng.start_seed_rqbit(
+                                &parsed.info_hash_hex.to_lowercase(),
+                                tbytes,
+                                dir,
+                                plan.trackers,
+                            )
+                        } else {
+                            eng.start_seed_dir(&parsed.info_hash_hex.to_lowercase(), &files, &paths, port)
+                        }
+                    } else {
+                        eng.start_seed_dir(&parsed.info_hash_hex.to_lowercase(), &files, &paths, port)
+                    };
+                    match handle_res {
                         Ok(handle) => {
                             let total_ws: u64 = parsed.files.iter().map(|f| f.size).sum();
                             let ws_started = Instant::now();

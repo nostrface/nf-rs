@@ -555,7 +555,20 @@ pub fn run_seed(
         .collect();
     let paths: Vec<PathBuf> = parsed.files.iter().map(|f| dir.join(&f.name)).collect();
     let port = engine.opts.torrent_port.unwrap_or(0) as u16;
-    let handle = engine.start_seed_dir(&parsed.info_hash_hex.to_lowercase(), &files, &paths, port)?;
+    let handle = if crate::rqbit_engine::is_loopback_test_mode(
+        &trackers,
+        &input.relays,
+        engine.opts.dht,
+    ) {
+        engine.start_seed_dir(&parsed.info_hash_hex.to_lowercase(), &files, &paths, port)?
+    } else {
+        engine.start_seed_rqbit(
+            &parsed.info_hash_hex.to_lowercase(),
+            m.torrent.clone(),
+            &dir,
+            trackers.clone(),
+        )?
+    };
 
     // transports: parity of webtorrent.ts:108-114
     let mut transports = vec!["tcp".to_string()];

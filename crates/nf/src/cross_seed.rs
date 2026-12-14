@@ -811,6 +811,7 @@ fn start_batch(
     ready: Vec<ReadyToSeed>,
     results: &mut [Value],
     active: &mut HashSet<String>,
+    relays: &[String],
 ) -> usize {
     let mut added = 0usize;
     for item in ready {
@@ -858,15 +859,29 @@ fn start_batch(
             .iter()
             .map(|f| item.staging_dir.join(&f.name))
             .collect();
-        // port hints: first session takes --bt-port, later sessions take
-        // base+1, base+2, ... falling back to an OS-assigned port.
-        let base = engine.opts.torrent_port.unwrap_or(0);
-        let mut port = base.wrapping_add(sessions.len() as u32) as u16;
-        let mut handle = engine.start_seed_dir(&key, &files, &paths, port);
-        if handle.is_err() && port != 0 {
-            port = 0;
-            handle = engine.start_seed_dir(&key, &files, &paths, port);
-        }
+        // Use real librqbit for public swarms; keep loopback wire for 127.0.0.1 unit tests.
+        let handle = if !crate::rqbit_engine::is_loopback_test_mode(
+            &item.event.trackers,
+            relays,
+            engine.opts.dht,
+        ) && !item._torrent.is_empty()
+        {
+            engine.start_seed_rqbit(
+                &key,
+                item._torrent.clone(),
+                &item.staging_dir,
+                item.event.trackers.clone(),
+            )
+        } else {
+            let base = engine.opts.torrent_port.unwrap_or(0);
+            let mut port = base.wrapping_add(sessions.len() as u32) as u16;
+            let mut h = engine.start_seed_dir(&key, &files, &paths, port);
+            if h.is_err() && port != 0 {
+                port = 0;
+                h = engine.start_seed_dir(&key, &files, &paths, port);
+            }
+            h
+        };
         match handle {
             Ok(h) => {
                 active.insert(key);
@@ -963,7 +978,7 @@ impl CrossSeedSession {
                 if let Ok((_, next_results, next_ready)) =
                     scan_once(&self.input, &self.roots, transport, &self.staging_root, &active)
                 {
-                    let added = start_batch(&engine, &mut sessions, next_ready, &mut results, &mut active);
+                    let added = start_batch(&engine, &mut sessions, next_ready, &mut results, &mut active, &self.input.relays);
                     if added > 0 {
                         write_json_compact(
                             out,
@@ -986,7 +1001,7 @@ impl CrossSeedSession {
                     if let Ok((_, next_results, next_ready)) =
                         scan_once(&self.input, &self.roots, transport, &self.staging_root, &active)
                     {
-                        let added = start_batch(&engine, &mut sessions, next_ready, &mut results, &mut active);
+                        let added = start_batch(&engine, &mut sessions, next_ready, &mut results, &mut active, &self.input.relays);
                         if added > 0 {
                             write_json_compact(
                                 out,
@@ -1138,7 +1153,7 @@ pub fn cross_seed_launch(
 
     let mut sessions: Vec<crate::engine::SeedHandle> = Vec::new();
     let had_trackers = ready.iter().any(|r| !r.trackers.is_empty());
-    start_batch(&engine, &mut sessions, ready, &mut results, &mut active);
+    start_batch(&engine, &mut sessions, ready, &mut results, &mut active, &input.relays);
 
     // transports: parity of webtorrent.ts:108-114
     let mut transports = vec!["tcp".to_string()];
