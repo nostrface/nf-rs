@@ -65,7 +65,7 @@ jobs:
           mkdir -p "dist/${NAME}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${NAME}/"
           cp LICENSE README.md "dist/${NAME}/"
-          tar -czf "dist/${NAME}.tar.gz" -C "dist/${NAME}" .
+          tar -czf "dist/${NAME}.tar.gz" -C "dist/${NAME}" "${{ matrix.bin }}" LICENSE README.md
           rm -rf "dist/${NAME}"
 
       - name: Package archive (Windows)

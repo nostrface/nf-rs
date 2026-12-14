@@ -206,18 +206,28 @@ fn serve_conn(
         stream.write_all(b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n")?;
         return Ok(());
     };
-    // Range/206 resume (download.ts downloadFile)
+    // Range/206 resume & bounded parallel chunks (bytes=start- or bytes=start-end)
     if let Some(r) = range {
-        if let Some(start_s) = r.strip_prefix("bytes=") {
-            if let Ok(start) = start_s.split('-').next().unwrap_or("").parse::<usize>() {
-                if start < bytes.len() {
-                    let slice = &bytes[start..];
+        if let Some(spec) = r.strip_prefix("bytes=") {
+            let mut parts = spec.splitn(2, '-');
+            if let Ok(start) = parts.next().unwrap_or("").parse::<usize>() {
+                let end_part = parts.next().unwrap_or("").trim();
+                let end = if end_part.is_empty() {
+                    bytes.len().saturating_sub(1)
+                } else {
+                    end_part
+                        .parse::<usize>()
+                        .unwrap_or(bytes.len().saturating_sub(1))
+                        .min(bytes.len().saturating_sub(1))
+                };
+                if start <= end && start < bytes.len() {
+                    let slice = &bytes[start..=end];
                     stream.write_all(
                         format!(
                             "HTTP/1.0 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
                             slice.len(),
                             start,
-                            bytes.len() - 1,
+                            end,
                             bytes.len()
                         )
                         .as_bytes(),
@@ -505,4 +515,54 @@ fn download_engine_none_uses_webseeds_only() {
     let log = server.log.lock().unwrap();
     assert_eq!(log.len(), 1, "expected exactly one web-seed GET, got {log:?}");
     assert_eq!(log[0].0, "/model.gguf");
+}
+
+#[test]
+fn download_parallel_range_chunks_and_cleans_bitmap() {
+    // 512 KiB payload split into 8 x 64 KiB parallel Range chunks across 4 workers
+    use sha2::Digest;
+    let payload: Vec<u8> = (0..(512 * 1024))
+        .map(|i| ((i * 31 + (i >> 7) * 13) & 0xff) as u8)
+        .collect();
+    let expected = hex::encode(sha2::Sha256::digest(&payload));
+    let server = TestServer::start();
+    server
+        .routes
+        .lock()
+        .unwrap()
+        .insert("/big.safetensors".into(), payload.clone());
+
+    let dir = std::env::temp_dir().join(format!("nf-parallel-range-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("big.safetensors");
+    std::env::set_var("NF_WEBSEED_CONNS", "4");
+    std::env::set_var("NF_WEBSEED_CHUNK_BYTES", "65536");
+    std::env::set_var("NF_WEBSEED_MIN_PARALLEL_BYTES", "131072");
+    std::env::set_var("NF_PROGRESS", "0");
+
+    let res = nf::download::download_file_http_sized(
+        &format!("{}/big.safetensors", server.base),
+        &dest,
+        &expected,
+        Some(payload.len() as u64),
+    );
+
+    std::env::remove_var("NF_WEBSEED_CONNS");
+    std::env::remove_var("NF_WEBSEED_CHUNK_BYTES");
+    std::env::remove_var("NF_WEBSEED_MIN_PARALLEL_BYTES");
+    std::env::remove_var("NF_PROGRESS");
+
+    let out = res.expect("parallel download must succeed");
+    assert!(out.verified, "parallel download must verify SHA-256");
+    assert_eq!(out.size, payload.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(!dir.join("big.safetensors.part").exists());
+    assert!(!dir.join("big.safetensors.part.chunks").exists());
+
+    // 1 probe (bytes=0-0) + 8 chunk Range requests = 9 requests
+    let log = server.log.lock().unwrap();
+    assert_eq!(log.len(), 9, "expected 1 probe + 8 range chunks, got {:?}", log.len());
+    assert!(log.iter().any(|(_, r)| r.as_deref() == Some("bytes=0-0")));
+    assert!(log.iter().any(|(_, r)| r.as_deref() == Some("bytes=65536-131071")));
 }

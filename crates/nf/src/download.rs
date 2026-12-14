@@ -417,7 +417,7 @@ pub fn run_download(
         let mut last_tampered: Option<(String, u64)> = None;
         let mut done = false;
         for url in candidates {
-            match download_file_http(&url, &dest, expected) {
+            match download_file_http_sized(&url, &dest, expected, Some(f.size)) {
                 Ok(r) if r.verified => {
                     results.push(json!({
                         "name": f.name,
@@ -723,11 +723,437 @@ fn hf_token_from_env() -> Option<String> {
         .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok().filter(|s| !s.trim().is_empty()))
 }
 
-/// Streaming HTTP(S) download of one file with `Range` resume support and
-/// incremental SHA-256 verification before atomic rename (constant ~64 KiB RAM
-/// regardless of file size). A tampered body leaves no `.part` behind so the
-/// next mirror starts clean.
+fn webseed_conns_from_env() -> usize {
+    std::env::var("NF_WEBSEED_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, 16)
+}
+
+fn webseed_chunk_bytes_from_env() -> u64 {
+    if let Ok(v) = std::env::var("NF_WEBSEED_CHUNK_BYTES") {
+        if let Ok(b) = v.trim().parse::<u64>() {
+            return b.clamp(64 * 1024, 64 * 1024 * 1024);
+        }
+    }
+    let mb = std::env::var("NF_WEBSEED_CHUNK_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(8)
+        .clamp(1, 64);
+    mb * 1024 * 1024
+}
+
+fn webseed_min_parallel_bytes() -> u64 {
+    std::env::var("NF_WEBSEED_MIN_PARALLEL_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(16 * 1024 * 1024)
+}
+
+fn progress_enabled(total_hint: u64) -> bool {
+    if let Ok(v) = std::env::var("NF_PROGRESS") {
+        let l = v.trim().to_ascii_lowercase();
+        if matches!(l.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+        if matches!(l.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+    }
+    total_hint >= 1024 * 1024
+}
+
+fn fmt_bytes_short(b: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let f = b as f64;
+    if f >= GIB {
+        format!("{:.2} GiB", f / GIB)
+    } else if f >= MIB {
+        format!("{:.1} MiB", f / MIB)
+    } else if f >= KIB {
+        format!("{:.1} KiB", f / KIB)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn fmt_eta(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0s".to_string();
+    }
+    let s = secs.round() as u64;
+    if s >= 3600 {
+        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn log_stderr_line(line: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
+}
+
+/// Parse total entity length from `Content-Range: bytes 0-0/12345`.
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_part) = header_val.trim().rsplit_once('/')?;
+    if total_part == "*" {
+        return None;
+    }
+    total_part.trim().parse::<u64>().ok()
+}
+
+fn build_webseed_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_call(Some(Duration::from_secs(180)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn write_at_offset(file: &std::sync::Mutex<std::fs::File>, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let f = file.lock().unwrap();
+        f.write_all_at(data, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Seek;
+        let mut f = file.lock().unwrap();
+        f.seek(std::io::SeekFrom::Start(offset))?;
+        f.write_all(data)
+    }
+}
+
+/// Probe `Range: bytes=0-0` to discover total size and confirm byte-range support.
+fn probe_range_total(agent: &ureq::Agent, url: &str) -> Option<u64> {
+    let mut req = agent
+        .get(url)
+        .header("Accept", "*/*")
+        .header("Accept-Encoding", "identity")
+        .header("User-Agent", "nostrface-cli/0.2")
+        .header("Range", "bytes=0-0");
+    if is_hf_host(url) {
+        if let Some(tok) = hf_token_from_env() {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+    }
+    let resp = req.call().ok()?;
+    if resp.status().as_u16() != 206 {
+        return None;
+    }
+    let cr = resp.headers().get("content-range")?.to_str().ok()?;
+    parse_content_range_total(cr)
+}
+
+fn download_file_http_parallel(
+    agent: &ureq::Agent,
+    url: &str,
+    dest: &Path,
+    part: &Path,
+    expected_sha256: &str,
+    total_size: u64,
+    conns: usize,
+    chunk_bytes: u64,
+) -> Result<HttpFileOutcome, String> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let mut chunks_os = part.as_os_str().to_os_string();
+    chunks_os.push(".chunks");
+    let chunks_path = PathBuf::from(chunks_os);
+
+    let num_chunks = ((total_size + chunk_bytes - 1) / chunk_bytes) as usize;
+    let file_label = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+
+    // Load or initialize resumable chunk bitmap + pre-sized `.part` file.
+    let part_matches_size = std::fs::metadata(part)
+        .map(|m| m.len() == total_size)
+        .unwrap_or(false);
+    let mut bitmap = if part_matches_size {
+        match std::fs::read(&chunks_path) {
+            Ok(b) if b.len() == num_chunks => b,
+            _ => vec![0u8; num_chunks],
+        }
+    } else {
+        vec![0u8; num_chunks]
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(part)
+        .map_err(|e| format!("open {}: {e}", part.display()))?;
+    if !part_matches_size {
+        file.set_len(total_size)
+            .map_err(|e| format!("set_len {}: {e}", part.display()))?;
+        bitmap.fill(0);
+    }
+    let _ = std::fs::write(&chunks_path, &bitmap);
+
+    let pending: Vec<usize> = bitmap
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &done)| if done == 0 { Some(i) } else { None })
+        .collect();
+    let already_done_chunks = num_chunks - pending.len();
+    let already_done_bytes: u64 = (0..num_chunks)
+        .filter(|&i| bitmap[i] != 0)
+        .map(|i| {
+            let start = (i as u64) * chunk_bytes;
+            (total_size - start).min(chunk_bytes)
+        })
+        .sum();
+
+    let show_progress = progress_enabled(total_size);
+    let worker_count = conns.min(pending.len().max(1));
+    if show_progress {
+        if already_done_chunks > 0 {
+            log_stderr_line(&format!(
+                "[nf] resuming {} ({}) via http ({} streams, {}/{} chunks cached)…",
+                file_label,
+                fmt_bytes_short(total_size),
+                worker_count,
+                already_done_chunks,
+                num_chunks
+            ));
+        } else {
+            log_stderr_line(&format!(
+                "[nf] pulling {} ({}) via http ({} streams)…",
+                file_label,
+                fmt_bytes_short(total_size),
+                worker_count
+            ));
+        }
+    }
+
+    let started = Instant::now();
+    let bytes_done = Arc::new(AtomicU64::new(already_done_bytes));
+    let next_pos = Arc::new(AtomicUsize::new(0));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let out_file = Arc::new(Mutex::new(file));
+    let bitmap_state = Arc::new(Mutex::new(bitmap));
+    let last_log = Arc::new(Mutex::new(Instant::now()));
+    let pending = Arc::new(pending);
+    let hf_tok = if is_hf_host(url) { hf_token_from_env() } else { None };
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let agent = agent.clone();
+            let pending = pending.clone();
+            let next_pos = next_pos.clone();
+            let aborted = aborted.clone();
+            let first_err = first_err.clone();
+            let out_file = out_file.clone();
+            let bitmap_state = bitmap_state.clone();
+            let bytes_done = bytes_done.clone();
+            let last_log = last_log.clone();
+            let chunks_path = chunks_path.clone();
+            let file_label = file_label.clone();
+            let hf_tok = hf_tok.clone();
+            scope.spawn(move || {
+                loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                    if pos >= pending.len() {
+                        return;
+                    }
+                    let idx = pending[pos];
+                    let start = (idx as u64) * chunk_bytes;
+                    let end = (start + chunk_bytes - 1).min(total_size - 1);
+                    let want_len = (end - start + 1) as usize;
+
+                    let mut chunk_buf: Option<Vec<u8>> = None;
+                    let mut last_attempt_err = String::new();
+                    for attempt in 1..=6u32 {
+                        if aborted.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut req = agent
+                            .get(url)
+                            .header("Accept", "*/*")
+                            .header("Accept-Encoding", "identity")
+                            .header("User-Agent", "nostrface-cli/0.2")
+                            .header("Range", &format!("bytes={start}-{end}"));
+                        if let Some(ref tok) = hf_tok {
+                            req = req.header("Authorization", &format!("Bearer {tok}"));
+                        }
+                        match req.call() {
+                            Ok(mut resp) => {
+                                let st = resp.status().as_u16();
+                                if st != 206 && !(st == 200 && start == 0 && want_len as u64 == total_size) {
+                                    last_attempt_err = format!("HTTP {st} for chunk {idx} ({url})");
+                                } else {
+                                    let mut buf = Vec::with_capacity(want_len);
+                                    let mut reader = resp.body_mut().as_reader();
+                                    let mut tmp = [0u8; 64 * 1024];
+                                    let mut read_ok = true;
+                                    loop {
+                                        match reader.read(&mut tmp) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                buf.extend_from_slice(&tmp[..n]);
+                                                let done_now =
+                                                    bytes_done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                                                if show_progress {
+                                                    if let Ok(mut lg) = last_log.try_lock() {
+                                                        if lg.elapsed() >= Duration::from_secs(5) {
+                                                            *lg = Instant::now();
+                                                            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                                                            let session_bytes = done_now.saturating_sub(already_done_bytes);
+                                                            let rate = session_bytes as f64 / elapsed;
+                                                            let pct = (done_now as f64 / total_size.max(1) as f64) * 100.0;
+                                                            let eta = if rate > 1.0 {
+                                                                total_size.saturating_sub(done_now) as f64 / rate
+                                                            } else {
+                                                                0.0
+                                                            };
+                                                            log_stderr_line(&format!(
+                                                                "[nf] {}: {} / {} ({:.1}%) · {}/s · ETA {}",
+                                                                file_label,
+                                                                fmt_bytes_short(done_now),
+                                                                fmt_bytes_short(total_size),
+                                                                pct.min(100.0),
+                                                                fmt_bytes_short(rate as u64),
+                                                                fmt_eta(eta)
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                // Roll back bytes counted for this failed partial attempt
+                                                bytes_done.fetch_sub(buf.len() as u64, Ordering::Relaxed);
+                                                last_attempt_err = format!("read chunk {idx}: {e}");
+                                                read_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if read_ok && buf.len() == want_len {
+                                        chunk_buf = Some(buf);
+                                        break;
+                                    } else if read_ok {
+                                        bytes_done.fetch_sub(buf.len() as u64, Ordering::Relaxed);
+                                        last_attempt_err = format!(
+                                            "short chunk {idx}: got {} bytes, want {want_len}",
+                                            buf.len()
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                last_attempt_err = format!("http GET chunk {idx} {url}: {e}");
+                            }
+                        }
+                        if attempt < 6 {
+                            std::thread::sleep(Duration::from_millis((1000u64 * attempt as u64).min(10_000)));
+                        }
+                    }
+
+                    let Some(data) = chunk_buf else {
+                        aborted.store(true, Ordering::Relaxed);
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(last_attempt_err);
+                        }
+                        return;
+                    };
+
+                    if let Err(e) = write_at_offset(&out_file, start, &data) {
+                        aborted.store(true, Ordering::Relaxed);
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(format!("write chunk {idx}: {e}"));
+                        }
+                        return;
+                    }
+
+                    let mut bm = bitmap_state.lock().unwrap();
+                    bm[idx] = 1;
+                    let _ = std::fs::write(&chunks_path, &*bm);
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.lock().unwrap().take() {
+        return Err(err);
+    }
+    out_file
+        .lock()
+        .unwrap()
+        .flush()
+        .map_err(|e| format!("flush {}: {e}", part.display()))?;
+    drop(out_file);
+
+    let actual = nf_core::verify::sha256_file(part.to_string_lossy().as_ref())
+        .map_err(|e| format!("sha256 {}: {e}", part.display()))?;
+    if actual == expected_sha256.to_lowercase() {
+        let _ = std::fs::remove_file(&chunks_path);
+        std::fs::rename(part, dest).map_err(|e| format!("rename to {}: {e}", dest.display()))?;
+        if show_progress {
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let session_bytes = total_size.saturating_sub(already_done_bytes);
+            let rate = session_bytes as f64 / elapsed;
+            log_stderr_line(&format!(
+                "[nf] verified {} ({} in {:.1}s · {}/s · sha256 ok)",
+                file_label,
+                fmt_bytes_short(total_size),
+                elapsed,
+                fmt_bytes_short(rate as u64)
+            ));
+        }
+        Ok(HttpFileOutcome {
+            verified: true,
+            size: total_size,
+        })
+    } else {
+        let _ = std::fs::remove_file(part);
+        let _ = std::fs::remove_file(&chunks_path);
+        Ok(HttpFileOutcome {
+            verified: false,
+            size: total_size,
+        })
+    }
+}
+
+/// Streaming HTTP(S) download of one file with parallel `Range` chunking for
+/// large files (`NF_WEBSEED_CONNS`, default 8 × 8 MiB), resumable `.part` +
+/// `.part.chunks` state, live stderr progress, and SHA-256 verification before
+/// atomic rename. A tampered body leaves no `.part` behind so the next mirror
+/// starts clean.
 pub fn download_file_http(url: &str, dest: &Path, expected_sha256: &str) -> Result<HttpFileOutcome, String> {
+    download_file_http_sized(url, dest, expected_sha256, None)
+}
+
+/// Like [`download_file_http`], using `expected_size` to skip the `Range: bytes=0-0`
+/// probe for small files (< `NF_WEBSEED_MIN_PARALLEL_BYTES`, default 16 MiB).
+pub fn download_file_http_sized(
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+) -> Result<HttpFileOutcome, String> {
     use sha2::{Digest, Sha256};
 
     let mut part_os = dest.as_os_str().to_os_string();
@@ -736,12 +1162,34 @@ pub fn download_file_http(url: &str, dest: &Path, expected_sha256: &str) -> Resu
     if let Some(parent) = part.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let existing_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
 
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
+    let agent = build_webseed_agent();
+    let conns = webseed_conns_from_env();
+    let min_parallel = webseed_min_parallel_bytes();
+    let should_try_parallel = conns > 1
+        && match expected_size {
+            Some(sz) => sz >= min_parallel,
+            None => false,
+        };
+    if should_try_parallel {
+        if let Some(total_size) = probe_range_total(&agent, url) {
+            if total_size >= min_parallel {
+                let chunk_bytes = webseed_chunk_bytes_from_env();
+                return download_file_http_parallel(
+                    &agent,
+                    url,
+                    dest,
+                    &part,
+                    expected_sha256,
+                    total_size,
+                    conns,
+                    chunk_bytes,
+                );
+            }
+        }
+    }
+
+    let existing_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let mut req = agent
         .get(url)
         .header("Accept", "*/*")
@@ -760,6 +1208,19 @@ pub fn download_file_http(url: &str, dest: &Path, expected_sha256: &str) -> Resu
     if status != 200 && status != 206 {
         return Err(format!("HTTP {status} for {url}"));
     }
+
+    let expected_total: Option<u64> = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total)
+        .or_else(|| {
+            resp.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|cl| if status == 206 { cl + existing_len } else { cl })
+        });
 
     // Resume only when the server honoured Range (206); a 200 restarts cleanly.
     let resume = existing_len > 0 && status == 206;
@@ -788,6 +1249,25 @@ pub fn download_file_http(url: &str, dest: &Path, expected_sha256: &str) -> Resu
         std::fs::File::create(&part).map_err(|e| format!("create {}: {e}", part.display()))?
     };
 
+    let show_progress = progress_enabled(expected_total.unwrap_or(0));
+    let file_label = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let started = Instant::now();
+    let start_bytes = total_size;
+    let mut last_log = Instant::now();
+    if show_progress {
+        log_stderr_line(&format!(
+            "[nf] pulling {} ({}) via http (1 stream)…",
+            file_label,
+            expected_total
+                .map(fmt_bytes_short)
+                .unwrap_or_else(|| "unknown".into())
+        ));
+    }
+
     let mut reader = resp.body_mut().as_reader();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -798,6 +1278,35 @@ pub fn download_file_http(url: &str, dest: &Path, expected_sha256: &str) -> Resu
         out.write_all(&buf[..n]).map_err(|e| format!("write {}: {e}", part.display()))?;
         hasher.update(&buf[..n]);
         total_size += n as u64;
+        if show_progress && last_log.elapsed() >= Duration::from_secs(5) {
+            last_log = Instant::now();
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let rate = (total_size.saturating_sub(start_bytes)) as f64 / elapsed;
+            if let Some(tot) = expected_total {
+                let pct = (total_size as f64 / tot.max(1) as f64) * 100.0;
+                let eta = if rate > 1.0 {
+                    tot.saturating_sub(total_size) as f64 / rate
+                } else {
+                    0.0
+                };
+                log_stderr_line(&format!(
+                    "[nf] {}: {} / {} ({:.1}%) · {}/s · ETA {}",
+                    file_label,
+                    fmt_bytes_short(total_size),
+                    fmt_bytes_short(tot),
+                    pct.min(100.0),
+                    fmt_bytes_short(rate as u64),
+                    fmt_eta(eta)
+                ));
+            } else {
+                log_stderr_line(&format!(
+                    "[nf] {}: {} · {}/s",
+                    file_label,
+                    fmt_bytes_short(total_size),
+                    fmt_bytes_short(rate as u64)
+                ));
+            }
+        }
     }
     out.flush().map_err(|e| format!("flush {}: {e}", part.display()))?;
     drop(out);
@@ -805,6 +1314,17 @@ pub fn download_file_http(url: &str, dest: &Path, expected_sha256: &str) -> Resu
     let actual = hex::encode(hasher.finalize());
     if actual == expected_sha256.to_lowercase() {
         std::fs::rename(&part, dest).map_err(|e| format!("rename to {}: {e}", dest.display()))?;
+        if show_progress {
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let rate = (total_size.saturating_sub(start_bytes)) as f64 / elapsed;
+            log_stderr_line(&format!(
+                "[nf] verified {} ({} in {:.1}s · {}/s · sha256 ok)",
+                file_label,
+                fmt_bytes_short(total_size),
+                elapsed,
+                fmt_bytes_short(rate as u64)
+            ));
+        }
         Ok(HttpFileOutcome { verified: true, size: total_size })
     } else {
         let _ = std::fs::remove_file(&part);

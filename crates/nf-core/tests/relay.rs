@@ -259,3 +259,71 @@ fn unsupported_scheme_rejected() {
     let err = pool.connect().unwrap_err();
     assert!(err.contains("unsupported scheme"), "{err}");
 }
+
+#[test]
+fn multi_relay_fast_eose_does_not_stall_on_slow_secondary() {
+    // Fast primary relay sends EVENT + EOSE immediately.
+    let p_fast = free_port();
+    let r_fast = spawn_mock_relay(p_fast);
+
+    // Secondary relay accepts TCP + WS upgrade but never sends EOSE.
+    let p_slow = free_port();
+    let slow_listener = TcpListener::bind(("127.0.0.1", p_slow)).unwrap();
+    slow_listener.set_nonblocking(true).unwrap();
+    let r_slow = Arc::new(AtomicBool::new(true));
+    let r_slow_bg = r_slow.clone();
+    std::thread::spawn(move || {
+        while r_slow_bg.load(Ordering::SeqCst) {
+            if let Ok((mut stream, _)) = slow_listener.accept() {
+                stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(Duration::from_millis(50))).ok();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                        Err(_) => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
+                let key = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    ws_accept(&key)
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                // Hold connection open silently without sending EOSE
+                while r_slow_bg.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+
+    let t0 = std::time::Instant::now();
+    let pool = RelayPool::new(
+        vec![format!("ws://127.0.0.1:{p_fast}/"), format!("ws://127.0.0.1:{p_slow}/")],
+        Some(RelayPoolOptions { timeout_ms: Some(15_000) }),
+    );
+    pool.connect().unwrap();
+    let events = pool.query(&json!({"kinds": [2003]})).unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(events.len(), 1);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "multi-relay query should return shortly after primary EOSE, took {:?}",
+        elapsed
+    );
+    pool.close();
+    r_fast.store(false, Ordering::SeqCst);
+    r_slow.store(false, Ordering::SeqCst);
+}

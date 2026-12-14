@@ -1,6 +1,6 @@
 [package]
 name = "nf-core"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "nostrface core protocol library — Rust parity of packages/core (NIP-35/social events, BEP-52 hybrid torrents, magnets, relay pool, HF prefill)"
 license = "MIT"
@@ -13,5 +13,5 @@ k256 = { version = "0.13", features = ["schnorr"] }
 getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
 tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }

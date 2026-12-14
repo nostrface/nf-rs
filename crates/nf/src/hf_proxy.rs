@@ -28,7 +28,7 @@ use nf_core::nip35::{ModelType, ParsedModelEvent, WebSeed};
 use serde_json::{json, Value};
 
 use crate::cli::Res;
-use crate::download::{download_file_http, ipfs_fallback_webseeds, safe_join, web_seed_file_urls};
+use crate::download::{download_file_http_sized, ipfs_fallback_webseeds, safe_join, web_seed_file_urls};
 use crate::relay::{query_model_events, RelayTransport};
 use crate::util::{write_json_pretty, EngineOptions};
 
@@ -722,7 +722,7 @@ impl ProxyState {
         let mut last_error: Option<String> = None;
         let mut saw_tampered = false;
         for url in candidates {
-            match download_file_http(&url, dest, expected) {
+            match download_file_http_sized(&url, dest, expected, Some(file_entry.size)) {
                 Ok(r) if r.verified => return Ok((dest.to_path_buf(), "http")),
                 Ok(_) => {
                     saw_tampered = true;
