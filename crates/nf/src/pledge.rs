@@ -578,6 +578,11 @@ fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+#[cfg(not(unix))]
+fn current_uid() -> u32 {
+    0
+}
+
 /// launchctl bootstrap command for the user GUI domain (pledge.ts:327-328):
 /// `launchctl bootstrap gui/<uid> <plist>` — extracted for offline testing.
 pub fn launchctl_bootstrap_cmd(uid: u32, plist: &str) -> (String, Vec<String>) {
