@@ -113,6 +113,38 @@ fn is_allowed_host_header(host_header: Option<&str>) -> bool {
     matches!(bare, "127.0.0.1" | "localhost" | "::1")
 }
 
+fn is_allowed_origin(headers: &HashMap<String, String>) -> bool {
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    let Some(origin) = headers.get("origin") else {
+        return true;
+    };
+    let o = origin.trim();
+    if o.is_empty() {
+        return true;
+    }
+    let rest = o
+        .strip_prefix("http://")
+        .or_else(|| o.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if authority.starts_with("[::1]") {
+        return true;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_strict_infohash(h: &str) -> bool {
+    (h.len() == 40 || h.len() == 64) && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn content_type_for_path(file_path: &str) -> &'static str {
     let lower = file_path.to_ascii_lowercase();
     if lower.ends_with(".json") {
@@ -387,8 +419,22 @@ pub fn select_proxy_event<'a>(
         }
     }
 
-    // Prefer newest event with SHA-256 file hashes published
+    // Prefer official NostrFace publisher (when no explicit allowlist), then
+    // events with SHA-256 file hashes published, then newest timestamp.
     matches.sort_by(|a, b| {
+        if author_set.is_empty() {
+            let a_trusted = a
+                .event
+                .pubkey
+                .eq_ignore_ascii_case(crate::download::OFFICIAL_NOSTRFACE_PUBKEY);
+            let b_trusted = b
+                .event
+                .pubkey
+                .eq_ignore_ascii_case(crate::download::OFFICIAL_NOSTRFACE_PUBKEY);
+            if a_trusted != b_trusted {
+                return b_trusted.cmp(&a_trusted);
+            }
+        }
         let a_has = a.files.iter().any(|f| f.sha256.is_some());
         let b_has = b.files.iter().any(|f| f.sha256.is_some());
         b_has
@@ -573,6 +619,15 @@ impl ProxyState {
             .iter()
             .find(|f| f.name == file_name)
             .ok_or_else(|| format!("file {file_name} not listed in event"))?;
+        if !is_strict_infohash(&ev.info_hash_hex) {
+            return Err(format!("invalid infohash: {}", ev.info_hash_hex));
+        }
+        if file_entry.sha256.is_none() {
+            return Err(format!(
+                "refusing to serve {} without a published SHA-256 hash",
+                file_entry.name
+            ));
+        }
         let model_dir = self.cache_dir.join(ev.info_hash_hex.to_lowercase());
         let dest = safe_join(&model_dir, &file_entry.name)
             .ok_or_else(|| format!("unsafe file path: {}", file_entry.name))?;
@@ -630,19 +685,20 @@ impl ProxyState {
         model_dir: &Path,
         dest: &Path,
     ) -> Result<(PathBuf, &'static str), String> {
+        let expected = file_entry.sha256.as_deref().ok_or_else(|| {
+            format!(
+                "refusing to serve {} without a published SHA-256 hash",
+                file_entry.name
+            )
+        })?;
         // 1. Check local cache first (re-verify SHA-256 against signed event)
         if let Ok(st) = std::fs::metadata(dest) {
             if st.is_file() && st.len() == file_entry.size {
-                match &file_entry.sha256 {
-                    None => return Ok((dest.to_path_buf(), "cache")),
-                    Some(expected) => {
-                        if let Ok(actual) =
-                            nf_core::verify::sha256_file(dest.to_string_lossy().as_ref())
-                        {
-                            if actual.eq_ignore_ascii_case(expected) {
-                                return Ok((dest.to_path_buf(), "cache"));
-                            }
-                        }
+                if let Ok(actual) =
+                    nf_core::verify::sha256_file(dest.to_string_lossy().as_ref())
+                {
+                    if actual.eq_ignore_ascii_case(expected) {
+                        return Ok((dest.to_path_buf(), "cache"));
                     }
                 }
             }
@@ -677,19 +733,14 @@ impl ProxyState {
                         rq.shutdown();
                         if let Ok(out) = fres {
                             if out.complete && dest.is_file() {
-                                match &file_entry.sha256 {
-                                    None => return Ok((dest.to_path_buf(), "p2p")),
-                                    Some(expected) => {
-                                        if let Ok(actual) = nf_core::verify::sha256_file(
-                                            dest.to_string_lossy().as_ref(),
-                                        ) {
-                                            if actual.eq_ignore_ascii_case(expected) {
-                                                return Ok((dest.to_path_buf(), "p2p"));
-                                            }
-                                            // Never leave corrupt bytes on disk
-                                            let _ = std::fs::remove_file(dest);
-                                        }
+                                if let Ok(actual) = nf_core::verify::sha256_file(
+                                    dest.to_string_lossy().as_ref(),
+                                ) {
+                                    if actual.eq_ignore_ascii_case(expected) {
+                                        return Ok((dest.to_path_buf(), "p2p"));
                                     }
+                                    // Never leave corrupt bytes on disk
+                                    let _ = std::fs::remove_file(dest);
                                 }
                             }
                         }
@@ -1075,12 +1126,13 @@ fn handle_http_connection(mut stream: TcpStream, state: &ProxyState) -> std::io:
 
     let head_only = method == "HEAD";
     if is_loopback_bind(&state.opts.host)
-        && !is_allowed_host_header(headers.get("host").map(|s| s.as_str()))
+        && (!is_allowed_host_header(headers.get("host").map(|s| s.as_str()))
+            || !is_allowed_origin(&headers))
     {
         return write_json_response(
             &mut stream,
             403,
-            &json!({"error": "Forbidden host header"}),
+            &json!({"error": "Forbidden host or cross-site origin"}),
             head_only,
         );
     }

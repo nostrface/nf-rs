@@ -438,11 +438,35 @@ pub fn to_publish_input(imp: &HfImport, description: Option<String>, created_at:
 // HTTP(S) client via ureq + rustls (supports https://huggingface.co & local http://)
 // ---------------------------------------------------------------------------
 
+fn is_token_eligible_url(url: &str) -> bool {
+    if let Some(rest) = url.strip_prefix("https://") {
+        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if auth.is_empty() || auth.contains('@') {
+            return false;
+        }
+        let host = auth.split(':').next().unwrap_or("").to_ascii_lowercase();
+        return host == "huggingface.co" || host == "hf.co";
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if auth.is_empty() || auth.contains('@') {
+            return false;
+        }
+        if auth.starts_with("[::1]") {
+            return true;
+        }
+        let host = auth.split(':').next().unwrap_or("").to_ascii_lowercase();
+        return host == "127.0.0.1" || host == "localhost" || host == "::1";
+    }
+    false
+}
+
 /// GET a JSON document over HTTP or HTTPS; returns (body, Link header). Non-200 → Err.
 pub fn http_get_json(url: &str, token: Option<&str>, timeout_ms: u64) -> Result<(Value, Option<String>), String> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_millis(timeout_ms)))
         .http_status_as_error(false)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .build();
     let agent = ureq::Agent::new_with_config(config);
     let mut req = agent
@@ -450,7 +474,7 @@ pub fn http_get_json(url: &str, token: Option<&str>, timeout_ms: u64) -> Result<
         .header("Accept", "application/json")
         .header("User-Agent", "nostrface-cli/0.2");
     if let Some(t) = token {
-        if !t.is_empty() {
+        if !t.is_empty() && is_token_eligible_url(url) {
             req = req.header("Authorization", &format!("Bearer {t}"));
         }
     }

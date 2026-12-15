@@ -334,10 +334,32 @@ pub struct ParsedModelEvent {
     pub description: String,
 }
 
+/// Reject events dated more than 10 minutes in the future (prevents newest-wins hijacking).
+pub const MAX_FUTURE_SKEW_SEC: i64 = 600;
+
+fn is_valid_revision(rev: &str) -> bool {
+    if rev.is_empty() || rev.len() > 64 {
+        return false;
+    }
+    if rev == "." || rev == ".." || rev.contains("..") {
+        return false;
+    }
+    rev.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Verify the signature (strict) and extract structured fields.
-/// Returns None for wrong kind, bad signature, or missing required tags.
+/// Returns None for wrong kind, bad signature, future timestamp, invalid infohash,
+/// invalid revision/file size, or missing required tags.
 pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
     if event.kind != MODEL_EVENT_KIND {
+        return None;
+    }
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if event.created_at > now_sec.saturating_add(MAX_FUTURE_SKEW_SEC) {
         return None;
     }
     if !verify_event(event) {
@@ -354,36 +376,47 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
     // NIP-35 `title` wins; legacy events carry the title in `t`
     let title = first("title").or_else(|| first("t"))?;
     let model_id = first("d")?;
-    let info_hash_hex = first("x")?;
+    let info_hash_hex = first("x")?.to_lowercase();
+    if !(is_hex_len(&info_hash_hex, 40) || is_hex_len(&info_hash_hex, 64)) {
+        return None;
+    }
+    let revision = first("revision");
+    if let Some(ref rev) = revision {
+        if !is_valid_revision(rev) {
+            return None;
+        }
+    }
 
     let mut sha256_by_name: Vec<(String, String)> = Vec::new();
     for t in by_tag("sha256") {
         if let (Some(name), Some(hex)) = (t.get(1), t.get(2)) {
-            if !name.is_empty() && !hex.is_empty() {
-                sha256_by_name.push((name.clone(), hex.to_lowercase()));
+            let h = hex.to_lowercase();
+            if !name.is_empty() && is_hex_len(&h, 64) {
+                sha256_by_name.push((name.clone(), h));
             }
         }
     }
-    let files: Vec<ParsedModelFile> = by_tag("file")
-        .iter()
-        .map(|t| {
-            let name = t.get(1).cloned().unwrap_or_default();
-            let size = t.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let mut f = ParsedModelFile {
-                name: name.clone(),
-                size,
-                sha256: sha256_by_name.iter().find(|(n, _)| *n == name).map(|(_, h)| h.clone()),
-                pieces_root: None,
-            };
-            if let Some(pr) = t.get(3) {
-                let pr = pr.to_lowercase();
-                if is_hex_len(&pr, 64) {
-                    f.pieces_root = Some(pr);
-                }
+    let mut files: Vec<ParsedModelFile> = Vec::new();
+    for t in by_tag("file") {
+        let name = t.get(1).cloned().unwrap_or_default();
+        let size = match t.get(2) {
+            Some(s) if !s.is_empty() => s.parse::<u64>().ok()?,
+            _ => 0,
+        };
+        let mut f = ParsedModelFile {
+            name: name.clone(),
+            size,
+            sha256: sha256_by_name.iter().find(|(n, _)| *n == name).map(|(_, h)| h.clone()),
+            pieces_root: None,
+        };
+        if let Some(pr) = t.get(3) {
+            let pr = pr.to_lowercase();
+            if is_hex_len(&pr, 64) {
+                f.pieces_root = Some(pr);
             }
-            f
-        })
-        .collect();
+        }
+        files.push(f);
+    }
 
     let mut info_hash_v2: Option<String> = None;
     for t in by_tag("i") {
@@ -452,7 +485,7 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
         info_hash_hex: info_hash_hex.to_lowercase(),
         info_hash_v2,
         model_type,
-        revision: first("revision"),
+        revision,
         upstream: first("upstream"),
         formats,
         total_size,

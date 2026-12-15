@@ -4,7 +4,7 @@
 const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 fn polymod(values: &[u8]) -> u32 {
-    const GEN: [u32; 5] = [0x3b6a57b2, 0x2650ce2d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+    const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
     let mut chk: u32 = 1;
     for v in values {
         let top = chk >> 25;
@@ -16,6 +16,18 @@ fn polymod(values: &[u8]) -> u32 {
         }
     }
     chk
+}
+
+fn hrp_expand(hrp: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hrp.len() * 2 + 1);
+    for b in hrp.bytes() {
+        out.push(b >> 5);
+    }
+    out.push(0);
+    for b in hrp.bytes() {
+        out.push(b & 31);
+    }
+    out
 }
 
 /// Decode a bech32 string into (hrp, 8-bit payload).
@@ -33,8 +45,9 @@ pub fn decode_bech32(s: &str) -> Result<(String, Vec<u8>), String> {
     if pos < 1 || pos + 7 > s.len() {
         return Err("bech32 separator in wrong position".into());
     }
-    let (hrp, data_part) = s.split_at(pos);
-    let mut data: Vec<u8> = Vec::new();
+    let hrp = &s[..pos];
+    let data_part = &s[pos + 1..];
+    let mut data: Vec<u8> = Vec::with_capacity(data_part.len());
     for c in data_part.bytes() {
         let idx = CHARSET
             .iter()
@@ -42,7 +55,9 @@ pub fn decode_bech32(s: &str) -> Result<(String, Vec<u8>), String> {
             .ok_or_else(|| format!("invalid bech32 data character '{}'", c as char))?;
         data.push(idx as u8);
     }
-    if polymod(&data) != 1 {
+    let mut chk_input = hrp_expand(hrp);
+    chk_input.extend_from_slice(&data);
+    if polymod(&chk_input) != 1 {
         return Err("bech32 checksum mismatch".into());
     }
     // 5-bit groups -> 8-bit bytes (drop the 6-char checksum)

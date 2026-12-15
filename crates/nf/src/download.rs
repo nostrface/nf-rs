@@ -45,20 +45,35 @@ pub struct RunInput {
     pub engine_options: crate::util::EngineOptions,
 }
 
+/// Official verified `_@nostrface.co` indexer pubkey. When no explicit `--author`
+/// allowlist is supplied, events signed by the official publisher take priority
+/// over unknown pubkeys so strangers cannot hijack indexed models.
+pub const OFFICIAL_NOSTRFACE_PUBKEY: &str =
+    "abab7fb1838a7aa61cedb1398107651aba219b79c5835eb0c70b58a676d46742";
+
 fn resolve_event_owned(
     model_id: &str,
     revision: Option<&str>,
+    authors: &[String],
     relays: &[String],
     transport: &dyn RelayTransport,
 ) -> Result<nf_core::nip35::ParsedModelEvent, Value> {
     let events = query_model_events(transport, relays, json!({"#d": [model_id]}), 30_000)
         .map_err(|e| json!({"ok": false, "error": e}))?;
+    let author_set: std::collections::HashSet<String> = authors
+        .iter()
+        .map(|a| crate::cross_seed::normalize_author_key(a))
+        .filter(|a| !a.is_empty())
+        .collect();
     // Candidates for modelId (any revision); dedupe their revision tags into
     // availableRevisions (parity of selectModelEvent + download.ts:450).
     let mut candidates: Vec<nf_core::nip35::ParsedModelEvent> = Vec::new();
     let mut available_revisions: Vec<String> = Vec::new();
     for ev in events {
         if ev.model_id != model_id {
+            continue;
+        }
+        if !author_set.is_empty() && !author_set.contains(&ev.event.pubkey.to_ascii_lowercase()) {
             continue;
         }
         if let Some(rev) = ev.revision.clone() {
@@ -90,7 +105,16 @@ fn resolve_event_owned(
         });
     }
     let mut matches = matches;
-    matches.sort_by_key(|e| std::cmp::Reverse(e.event.created_at));
+    matches.sort_by(|a, b| {
+        if author_set.is_empty() {
+            let a_trusted = a.event.pubkey.eq_ignore_ascii_case(OFFICIAL_NOSTRFACE_PUBKEY);
+            let b_trusted = b.event.pubkey.eq_ignore_ascii_case(OFFICIAL_NOSTRFACE_PUBKEY);
+            if a_trusted != b_trusted {
+                return b_trusted.cmp(&a_trusted);
+            }
+        }
+        b.event.created_at.cmp(&a.event.created_at)
+    });
     Ok(matches.into_iter().next().unwrap())
 }
 
@@ -165,7 +189,13 @@ pub fn run_download(
     transport: &dyn RelayTransport,
     out: &mut dyn Write,
 ) -> Res<i32> {
-    let parsed = match resolve_event_owned(&input.model_id, input.revision.as_deref(), &input.relays, transport) {
+    let parsed = match resolve_event_owned(
+        &input.model_id,
+        input.revision.as_deref(),
+        &input.authors,
+        &input.relays,
+        transport,
+    ) {
         Ok(p) => p,
         Err(v) => {
             write_json_pretty(out, &v);
@@ -712,26 +742,33 @@ pub fn web_seed_file_urls(seed: &nf_core::nip35::WebSeed, file_path: &str, torre
     out
 }
 
-/// Resolve `name` under `dir`, refusing paths that escape it (parity of safeJoin()).
+/// Resolve `name` under `dir`, refusing paths that escape it (empty, `.`, `..`,
+/// leading `/` or `\`, `\0`, backslashes, or Windows drive-letter prefixes).
 pub(crate) fn safe_join(dir: &Path, name: &str) -> Option<PathBuf> {
+    let bytes = name.as_bytes();
     if name.is_empty()
         || name.starts_with('/')
         || name.starts_with('\\')
         || name.contains('\0')
-        || name.split(['/', '\\']).any(|c| c == ".." || c == ".")
+        || name.contains('\\')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+        || name.split('/').any(|c| c.is_empty() || c == ".." || c == ".")
     {
         return None;
     }
     Some(dir.join(name))
 }
 
-fn is_hf_host(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or("");
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
+/// Strictly match HTTPS Hugging Face hosts with no userinfo (`@`).
+pub fn is_hf_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
     host == "huggingface.co" || host == "hf.co"
 }
 

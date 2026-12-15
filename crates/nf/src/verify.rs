@@ -35,6 +35,15 @@ pub fn run_verify(event_file: &str, dir: &str, out: &mut dyn Write) -> Res<i32> 
     };
     let root = std::fs::canonicalize(dir)
         .map_err(|e| format!("resolve dir {dir}: {e}"))?;
+    for f in &parsed.files {
+        if crate::download::safe_join(&root, &f.name).is_none() {
+            write_json_pretty(
+                out,
+                &json!({"ok": false, "error": format!("unsafe file path in event: {}", f.name)}),
+            );
+            return Ok(2);
+        }
+    }
     let tags: Vec<nf_core::verify::PublishedFile> = parsed
         .files
         .iter()
@@ -44,7 +53,10 @@ pub fn run_verify(event_file: &str, dir: &str, out: &mut dyn Write) -> Res<i32> 
         })
         .collect();
     let results = nf_core::verify::verify_model_files(&tags, |name| {
-        std::path::Path::new(&root).join(name).to_string_lossy().to_string()
+        crate::download::safe_join(&root, name)
+            .unwrap_or_else(|| root.join("__invalid__"))
+            .to_string_lossy()
+            .to_string()
     });
     let mut verified = 0u64;
     let mut tampered = 0u64;
@@ -84,9 +96,5 @@ pub fn run_verify(event_file: &str, dir: &str, out: &mut dyn Write) -> Res<i32> 
             "results": results_json,
         }),
     );
-    Ok(if tampered > 0 || missing > 0 {
-        1
-    } else {
-        0
-    })
+    Ok(if all_ok { 0 } else { 1 })
 }
