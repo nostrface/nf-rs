@@ -11,6 +11,7 @@
 //! nothing tampered is ever seeded. Seeding runs on the real engine via
 //! `Engine::start_seed_dir` with the 50ms poll wait policy.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -103,7 +104,7 @@ pub fn name_candidates(dir: &Path, p: &nf_core::nip35::ParsedModelEvent, explici
     raw.push(p.model_id.clone());
     let mut out: Vec<String> = Vec::new();
     for s in raw {
-        if s.is_empty() {
+        if s.is_empty() || s.contains('/') {
             continue;
         }
         if !out.contains(&s) {
@@ -132,38 +133,26 @@ struct RebuildFile {
     len: u64,
 }
 
-fn build_hybrid(
+fn assemble_from_hashed(
+    hashed: &nf_core::hybrid::HashedHybridFiles,
     name: &str,
-    piece_length: usize,
     pad_last: bool,
     pad_style: nf_core::hybrid::PadStyle,
     force_multi_file: bool,
-    files: &[RebuildFile],
-    sha256: bool,
 ) -> Result<nf_core::hybrid::HybridTorrent, String> {
-    let srcs: Vec<nf_core::hybrid::HybridFileSource> = files
-        .iter()
-        .map(|f| nf_core::hybrid::HybridFileSource {
-            path: f.rel.clone(),
-            source: nf_core::hybrid::FileSource::Path(f.abs.clone()),
-            length: Some(f.len as usize),
-        })
-        .collect();
-    nf_core::hybrid::create_hybrid_torrent(&nf_core::hybrid::HybridTorrentOptions {
-        name: name.to_string(),
-        files: srcs,
-        piece_length,
-        trackers: vec![],
-        url_list: vec![],
-        comment: None,
-        created_by: None,
-        creation_date: nf_core::hybrid::CreationDate::Omit,
-        private: false,
-        pad_last_file: pad_last,
+    nf_core::hybrid::assemble_hybrid_torrent(
+        hashed,
+        name,
+        pad_last,
         pad_style,
         force_multi_file,
-        sha256,
-    })
+        &[],
+        &[],
+        None,
+        None,
+        nf_core::hybrid::CreationDate::Omit,
+        false,
+    )
 }
 
 /// Find metainfo whose v1 infohash equals the event's `x` (seed.ts:112-207).
@@ -287,36 +276,54 @@ pub fn match_torrent(
         return Err("seed: no name candidates".into());
     }
 
+    let mut hashed_cache: HashMap<usize, nf_core::hybrid::HashedHybridFiles> = HashMap::new();
+    let mut sha256_verified = false;
+
     for (piece_length, pad_last) in attempts {
-        // probe with sha256=true for the trust check
-        let probe = build_hybrid(
+        // Hash every file from disk ONCE per unique piece_length (1 MiB streaming buffer),
+        // computing SHA-256 on the very first pass for the trust check.
+        if !hashed_cache.contains_key(&piece_length) {
+            let srcs: Vec<nf_core::hybrid::HybridFileSource> = files
+                .iter()
+                .map(|f| nf_core::hybrid::HybridFileSource {
+                    path: f.rel.clone(),
+                    source: nf_core::hybrid::FileSource::Path(f.abs.clone()),
+                    length: Some(f.len as usize),
+                })
+                .collect();
+            let hashed = nf_core::hybrid::hash_hybrid_files(&srcs, piece_length, !sha256_verified)?;
+            if !sha256_verified {
+                let mut bad: Vec<String> = Vec::new();
+                for bf in &hashed.entries {
+                    let ev = p.files.iter().find(|f| f.name == bf.path);
+                    if let (Some(_ev), Some(ev_sha), Some(bf_sha)) = (
+                        ev,
+                        ev.and_then(|e| e.sha256.as_ref()),
+                        bf.sha256.as_ref(),
+                    ) {
+                        if ev_sha.to_lowercase() != bf_sha.to_lowercase() {
+                            bad.push(bf.path.clone());
+                        }
+                    }
+                }
+                if !bad.is_empty() {
+                    return Err(format!(
+                        "seed: local files differ from the event's sha256: {} — refusing to seed",
+                        bad.join(", ")
+                    ));
+                }
+                sha256_verified = true;
+            }
+            hashed_cache.insert(piece_length, hashed);
+        }
+        let hashed = &hashed_cache[&piece_length];
+        let probe = assemble_from_hashed(
+            hashed,
             &names[0],
-            piece_length,
             pad_last,
             nf_core::hybrid::PadStyle::Bare,
             false,
-            &files,
-            true,
         )?;
-        let mut bad: Vec<String> = Vec::new();
-        for bf in &probe.files {
-            let ev = p.files.iter().find(|f| f.name == bf.path);
-            if let (Some(_ev), Some(ev_sha), Some(bf_sha)) = (
-                ev,
-                ev.and_then(|e| e.sha256.as_ref()),
-                bf.sha256.as_ref(),
-            ) {
-                if ev_sha.to_lowercase() != bf_sha.to_lowercase() {
-                    bad.push(bf.path.clone());
-                }
-            }
-        }
-        if !bad.is_empty() {
-            return Err(format!(
-                "seed: local files differ from the event's sha256: {} — refusing to seed",
-                bad.join(", ")
-            ));
-        }
         let single = probe.single_file;
         if !single {
             let mut pad_styles = vec![("bare", nf_core::hybrid::PadStyle::Bare)];
@@ -329,7 +336,7 @@ pub fn match_torrent(
             }
             for (style_label, style) in pad_styles {
                 for name in &names {
-                    let built = build_hybrid(name, piece_length, pad_last, style, false, &files, false)?;
+                    let built = assemble_from_hashed(hashed, name, pad_last, style, false)?;
                     tried.push(format!(
                         "rebuild name=\"{name}\" pieceLength={piece_length} padLast={pad_last} padStyle={style_label} → {}",
                         built.info_hash_v1
@@ -369,13 +376,11 @@ pub fn match_torrent(
         // Single-file edge cases: libtorrent single-file OR PirateFace 1-file multi-file (no pad)
         if files.len() == 1 {
             if !single {
-                let built = build_hybrid(
+                let built = assemble_from_hashed(
+                    hashed,
                     &files[0].rel,
-                    piece_length,
                     pad_last,
                     nf_core::hybrid::PadStyle::Bare,
-                    false,
-                    &files,
                     false,
                 )?;
                 tried.push(format!(
@@ -397,14 +402,12 @@ pub fn match_torrent(
             }
             if single || pad_last {
                 for name in &names {
-                    let built = build_hybrid(
+                    let built = assemble_from_hashed(
+                        hashed,
                         name,
-                        piece_length,
                         false,
                         nf_core::hybrid::PadStyle::Bare,
                         true,
-                        &files,
-                        false,
                     )?;
                     tried.push(format!(
                         "rebuild multi-1file \"{name}\" pieceLength={piece_length} → {}",

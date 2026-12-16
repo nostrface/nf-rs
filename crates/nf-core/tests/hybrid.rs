@@ -499,3 +499,80 @@ fn hybrid_info_is_raw_dict_and_v1_infohash_matches_sha1_of_info_bytes() {
     // The exported v1 infohash equals sha1 of the raw info-dict bytes.
     assert_eq!(hex::encode(Sha1::digest(t.info_bytes.as_slice())), t.info_hash_v1);
 }
+
+#[test]
+fn streaming_multi_chunk_file_matches_in_memory_and_single_pass_variants() {
+    use nf_core::hybrid::{assemble_hybrid_torrent, hash_hybrid_files, PadStyle};
+
+    // > 2 MiB file crosses multiple 1 MiB streaming read chunks and 256 KiB piece boundaries
+    let payload_a = content(17, 2 * 1024 * 1024 + 37_000);
+    let payload_b = content(29, 70_000);
+    let root = std::env::temp_dir().join(format!("nf-core-stream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let pa = root.join("weights.safetensors");
+    let pb = root.join("config.json");
+    std::fs::write(&pa, &payload_a).unwrap();
+    std::fs::write(&pb, &payload_b).unwrap();
+
+    let path_sources = vec![
+        HybridFileSource {
+            path: "weights.safetensors".into(),
+            source: FileSource::Path(pa),
+            length: Some(payload_a.len()),
+        },
+        HybridFileSource {
+            path: "config.json".into(),
+            source: FileSource::Path(pb),
+            length: Some(payload_b.len()),
+        },
+    ];
+    let hashed = hash_hybrid_files(&path_sources, 256 * 1024, true).unwrap();
+
+    for (pad_last, pad_style) in [
+        (true, PadStyle::Bare),
+        (true, PadStyle::Indexed),
+        (false, PadStyle::Bare),
+    ] {
+        let from_hashed = assemble_hybrid_torrent(
+            &hashed,
+            "org--big@abcdef123456",
+            pad_last,
+            pad_style,
+            false,
+            &[],
+            &[],
+            None,
+            None,
+            CreationDate::Omit,
+            false,
+        )
+        .unwrap();
+        let from_mem = create_hybrid_torrent(&HybridTorrentOptions {
+            name: "org--big@abcdef123456".into(),
+            piece_length: 256 * 1024,
+            pad_last_file: pad_last,
+            pad_style,
+            creation_date: CreationDate::Omit,
+            sha256: true,
+            files: vec![
+                HybridFileSource {
+                    path: "weights.safetensors".into(),
+                    source: FileSource::Bytes(payload_a.clone()),
+                    length: Some(payload_a.len()),
+                },
+                HybridFileSource {
+                    path: "config.json".into(),
+                    source: FileSource::Bytes(payload_b.clone()),
+                    length: Some(payload_b.len()),
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(from_hashed.info_hash_v1, from_mem.info_hash_v1);
+        assert_eq!(from_hashed.info_hash_v2, from_mem.info_hash_v2);
+        assert_eq!(from_hashed.torrent, from_mem.torrent);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

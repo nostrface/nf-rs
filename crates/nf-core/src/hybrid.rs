@@ -171,94 +171,119 @@ fn validate_path(p: &str) -> Result<Vec<&str>, String> {
     Ok(parts)
 }
 
-fn read_source(source: &FileSource) -> Result<Vec<u8>, String> {
+const STREAM_BUF_BYTES: usize = 1 << 20; // 1 MiB constant streaming buffer
+
+fn stream_source(
+    source: &FileSource,
+    buf: &mut [u8],
+    on_chunk: &mut impl FnMut(&[u8]),
+) -> Result<(), String> {
     match source {
-        FileSource::Bytes(b) => Ok(b.clone()),
+        FileSource::Bytes(b) => {
+            if !b.is_empty() {
+                on_chunk(b);
+            }
+            Ok(())
+        }
         FileSource::Path(p) => {
-            let mut f = std::fs::File::open(p).map_err(|e| format!("hybrid torrent: cannot read {}: {e}", p.display()))?;
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf).map_err(|e| format!("hybrid torrent: read error: {e}"))?;
-            Ok(buf)
+            let mut f = std::fs::File::open(p)
+                .map_err(|e| format!("hybrid torrent: cannot read {}: {e}", p.display()))?;
+            loop {
+                let n = f
+                    .read(buf)
+                    .map_err(|e| format!("hybrid torrent: read error: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                on_chunk(&buf[..n]);
+            }
+            Ok(())
         }
     }
 }
 
-/// Encode a dict whose keys are raw bytes (BEP-52 `piece layers`).
-fn bencode_binary_key_dict(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let mut sorted: Vec<&(Vec<u8>, Vec<u8>)> = entries.iter().collect();
-    sorted.sort_by(|x, y| compare_bytes(&x.0, &y.0));
-    let mut out = vec![b'd'];
-    for (k, v) in sorted {
-        out.extend(bencode(&bencode_raw_string(k)));
-        out.extend(bencode(&bencode_raw_string(v)));
-    }
-    out.push(b'e');
-    out
+/// Pre-hashed per-file digests and v1 piece hashes for a fixed `piece_length`.
+/// Allows assembling `.torrent` files for multiple `(name, pad_last, pad_style,
+/// force_multi_file)` variants with zero additional disk I/O.
+#[derive(Debug, Clone)]
+pub struct HashedHybridFiles {
+    pub piece_length: usize,
+    pub entries: Vec<HybridFileEntry>,
+    pub piece_layers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Flat 20-byte SHA-1 piece hashes when the last file is zero-padded to a piece boundary.
+    pub v1_pieces_padded: Vec<u8>,
+    /// Flat 20-byte SHA-1 piece hashes when the last file is NOT zero-padded (single-file or pad_last_file=false).
+    pub v1_pieces_unpadded: Vec<u8>,
+    pub total_length: usize,
 }
 
-/// Build a hybrid v1+v2 torrent, streaming every file once.
-pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTorrent, String> {
-    let name = options.name.as_str();
-    let piece_length = options.piece_length;
+/// Stream every file once (1 MiB constant buffer) to compute v1 SHA-1 pieces
+/// (both padded-last and unpadded-last variants), BEP-52 v2 Merkle piece roots
+/// and layers, and optionally whole-file SHA-256 digests.
+pub fn hash_hybrid_files(
+    input_files: &[HybridFileSource],
+    piece_length: usize,
+    compute_sha256: bool,
+) -> Result<HashedHybridFiles, String> {
     assert_v2_piece_length(piece_length)?;
-    if name.is_empty() || name.contains('/') {
-        return Err(format!("hybrid torrent: invalid name \"{name}\""));
-    }
-    if options.files.is_empty() {
+    if input_files.is_empty() {
         return Err("hybrid torrent: at least one file is required".into());
     }
-    let mut seen: Vec<String> = Vec::new();
-    for f in &options.files {
+    let mut seen: Vec<String> = Vec::with_capacity(input_files.len());
+    for f in input_files {
         validate_path(&f.path)?;
         if seen.iter().any(|p| p == &f.path) {
             return Err(format!("hybrid torrent: duplicate path \"{}\"", f.path));
         }
         seen.push(f.path.clone());
     }
-    for f in &options.files {
+    for f in input_files {
         // a path can't be both a file and a directory
         if seen.iter().any(|o| o.starts_with(&format!("{}/", f.path))) {
             return Err(format!("hybrid torrent: \"{}\" is both a file and a directory", f.path));
         }
     }
-    let single_file = !options.force_multi_file && options.files.len() == 1 && options.files[0].path == name;
-    let mut files: Vec<&HybridFileSource> = options.files.iter().collect();
+
+    let mut files: Vec<&HybridFileSource> = input_files.iter().collect();
     files.sort_by(|a, b| compare_torrent_paths(&a.path, &b.path));
 
-    let mut v1_pieces: Vec<Vec<u8>> = Vec::new();
+    let mut read_buf = vec![0u8; STREAM_BUF_BYTES];
+    let zero_chunk = vec![0u8; piece_length.min(STREAM_BUF_BYTES)];
+
+    let mut v1_pieces_padded: Vec<u8> = Vec::new();
+    let mut v1_pieces_unpadded: Vec<u8> = Vec::new();
     let mut v1 = Sha1::new();
     let mut v1_fill = 0usize;
-    let zero_chunk = vec![0u8; piece_length.min(1 << 20)];
 
-    let mut entries: Vec<HybridFileEntry> = Vec::new();
+    let mut entries: Vec<HybridFileEntry> = Vec::with_capacity(files.len());
     let mut piece_layers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut v1_files: Vec<Bencodable> = Vec::new();
-    let mut file_tree = Bencodable::Dict(Vec::new());
-    let mut pad_index: usize = 0;
 
     for (idx, f) in files.iter().enumerate() {
         let is_last = idx == files.len() - 1;
-        let data = read_source(&f.source)?;
-        // v1 sha1 over the piece boundaries
-        let mut off = 0;
-        while off < data.len() {
-            let n = (piece_length - v1_fill).min(data.len() - off);
-            v1.update(&data[off..off + n]);
-            v1_fill += n;
-            off += n;
-            if v1_fill == piece_length {
-                v1_pieces.push(v1.finalize().to_vec());
-                v1 = Sha1::new();
-                v1_fill = 0;
-            }
-        }
+        let mut merkle = MerkleFileHasher::new(piece_length)?;
+        let mut sha = if compute_sha256 { Some(Sha256::new()) } else { None };
 
-        let mut merkle = MerkleFileHasher::new(piece_length).unwrap();
-        let mut sha = if options.sha256 { Some(Sha256::new()) } else { None };
-        merkle.update(&data);
-        if let Some(h) = sha.as_mut() {
-            h.update(&data);
-        }
+        stream_source(&f.source, &mut read_buf, &mut |chunk| {
+            // v1 SHA-1 over piece boundaries
+            let mut off = 0;
+            while off < chunk.len() {
+                let n = (piece_length - v1_fill).min(chunk.len() - off);
+                v1.update(&chunk[off..off + n]);
+                v1_fill += n;
+                off += n;
+                if v1_fill == piece_length {
+                    let digest = v1.finalize_reset();
+                    v1_pieces_padded.extend_from_slice(&digest);
+                    v1_pieces_unpadded.extend_from_slice(&digest);
+                    v1_fill = 0;
+                }
+            }
+            merkle.update(chunk);
+            if let Some(h) = sha.as_mut() {
+                h.update(chunk);
+            }
+        })?;
+
         let d = merkle.digest();
         let dlen = d.length;
         if let Some(expected) = f.length {
@@ -269,22 +294,46 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
                 ));
             }
         }
-        let pad = if single_file || (is_last && !options.pad_last_file) {
-            0
-        } else {
-            pad_length(dlen, piece_length)
-        };
-        // v1 view: pad with zeros to the next piece boundary
-        let mut left = pad;
-        while left > 0 {
-            let n = left.min(zero_chunk.len());
-            v1.update(&zero_chunk[..n]);
-            v1_fill += n;
-            left -= n;
-            if v1_fill == piece_length {
-                v1_pieces.push(v1.finalize().to_vec());
+
+        let pad = pad_length(dlen, piece_length);
+        if is_last {
+            // Unpadded tail (used by single-file or pad_last_file=false)
+            if v1_fill > 0 {
+                let unpadded_digest = v1.clone().finalize();
+                v1_pieces_unpadded.extend_from_slice(&unpadded_digest);
+            }
+            // Padded tail (used by multi-file with pad_last_file=true)
+            let mut left = pad;
+            while left > 0 {
+                let n = left.min(zero_chunk.len());
+                v1.update(&zero_chunk[..n]);
+                v1_fill += n;
+                left -= n;
+                if v1_fill == piece_length {
+                    v1_pieces_padded.extend_from_slice(&v1.finalize());
+                    v1 = Sha1::new();
+                    v1_fill = 0;
+                }
+            }
+            if v1_fill > 0 {
+                v1_pieces_padded.extend_from_slice(&v1.finalize());
                 v1 = Sha1::new();
                 v1_fill = 0;
+            }
+        } else {
+            // Non-last files in multi-file torrents are always BEP-47 padded to the next piece boundary.
+            let mut left = pad;
+            while left > 0 {
+                let n = left.min(zero_chunk.len());
+                v1.update(&zero_chunk[..n]);
+                v1_fill += n;
+                left -= n;
+                if v1_fill == piece_length {
+                    let digest = v1.finalize_reset();
+                    v1_pieces_padded.extend_from_slice(&digest);
+                    v1_pieces_unpadded.extend_from_slice(&digest);
+                    v1_fill = 0;
+                }
             }
         }
 
@@ -297,15 +346,70 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
         if let (Some(root), Some(layer)) = (&d.pieces_root, &d.piece_layer) {
             piece_layers.push((root.clone(), layer.clone()));
         }
+    }
+
+    let total_length: usize = entries.iter().map(|e| e.length).sum();
+    Ok(HashedHybridFiles {
+        piece_length,
+        entries,
+        piece_layers,
+        v1_pieces_padded,
+        v1_pieces_unpadded,
+        total_length,
+    })
+}
+
+/// Assemble a bencoded hybrid torrent from already-hashed files with zero disk I/O.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_hybrid_torrent(
+    hashed: &HashedHybridFiles,
+    name: &str,
+    pad_last_file: bool,
+    pad_style: PadStyle,
+    force_multi_file: bool,
+    trackers: &[String],
+    url_list: &[String],
+    comment: Option<&str>,
+    created_by: Option<&str>,
+    creation_date: CreationDate,
+    private: bool,
+) -> Result<HybridTorrent, String> {
+    if name.is_empty() || name.contains('/') {
+        return Err(format!("hybrid torrent: invalid name \"{name}\""));
+    }
+    if hashed.entries.is_empty() {
+        return Err("hybrid torrent: at least one file is required".into());
+    }
+    let piece_length = hashed.piece_length;
+    let single_file =
+        !force_multi_file && hashed.entries.len() == 1 && hashed.entries[0].path == name;
+
+    let mut v1_files: Vec<Bencodable> = Vec::new();
+    let mut file_tree = Bencodable::Dict(Vec::new());
+    let mut pad_index: usize = 0;
+
+    for (idx, entry) in hashed.entries.iter().enumerate() {
+        let is_last = idx == hashed.entries.len() - 1;
+        let dlen = entry.length;
+        let pad = if single_file || (is_last && !pad_last_file) {
+            0
+        } else {
+            pad_length(dlen, piece_length)
+        };
 
         // v2 file tree leaf
         let mut leaf = Bencodable::Dict(Vec::new());
         leaf.set("length", Bencodable::Int(dlen as i64));
-        if let Some(root) = &d.pieces_root {
-            leaf.set("pieces root", bencode_raw_string(root));
+        if let Some(root_hex) = &entry.pieces_root {
+            let root = hex::decode(root_hex)
+                .map_err(|e| format!("hybrid torrent: invalid pieces_root hex: {e}"))?;
+            leaf.set("pieces root", bencode_raw_string(&root));
         }
-        let parts: Vec<&str> = if single_file { vec![name] } else { f.path.split('/').collect() };
-        // walk/create the tree; Bencodable::Dict is insertion ordered
+        let parts: Vec<&str> = if single_file {
+            vec![name]
+        } else {
+            entry.path.split('/').collect()
+        };
         {
             let mut node: &mut Bencodable = &mut file_tree;
             for part in &parts {
@@ -345,12 +449,12 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
             vf.set("length", Bencodable::Int(dlen as i64));
             vf.set(
                 "path",
-                Bencodable::List(f.path.split('/').map(|p| Bencodable::Str(p.to_string())).collect()),
+                Bencodable::List(entry.path.split('/').map(|p| Bencodable::Str(p.to_string())).collect()),
             );
             v1_files.push(vf);
             if pad > 0 {
                 pad_index += 1;
-                let pad_name = match options.pad_style {
+                let pad_name = match pad_style {
                     PadStyle::Bare => pad.to_string(),
                     PadStyle::Indexed => format!("{pad_index}-{pad}"),
                 };
@@ -365,27 +469,25 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
             }
         }
     }
-    if v1_fill > 0 {
-        v1_pieces.push(v1.finalize().to_vec());
-    }
 
-    let total_length: usize = entries.iter().map(|e| e.length).sum();
+    let pieces_concat: &[u8] = if single_file || !pad_last_file {
+        &hashed.v1_pieces_unpadded
+    } else {
+        &hashed.v1_pieces_padded
+    };
+
     let mut info = Bencodable::Dict(Vec::new());
     info.set("file tree", file_tree);
     if single_file {
-        info.set("length", Bencodable::Int(entries[0].length as i64));
+        info.set("length", Bencodable::Int(hashed.entries[0].length as i64));
     } else {
         info.set("files", Bencodable::List(v1_files));
     }
     info.set("meta version", Bencodable::Int(2));
     info.set("name", Bencodable::Str(name.to_string()));
     info.set("piece length", Bencodable::Int(piece_length as i64));
-    let mut pieces_concat = Vec::new();
-    for p in &v1_pieces {
-        pieces_concat.extend_from_slice(p);
-    }
-    info.set("pieces", bencode_raw_string(&pieces_concat));
-    if options.private {
+    info.set("pieces", bencode_raw_string(pieces_concat));
+    if private {
         info.set("private", Bencodable::Int(1));
     }
     let info_bytes = bencode(&info);
@@ -393,26 +495,25 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
     let info_hash_v2 = hex::encode(Sha256::digest(info_bytes.as_slice()));
 
     let mut root = Bencodable::Dict(Vec::new());
-    if !options.trackers.is_empty() {
-        root.set("announce", Bencodable::Str(options.trackers[0].clone()));
+    if !trackers.is_empty() {
+        root.set("announce", Bencodable::Str(trackers[0].clone()));
         root.set(
             "announce-list",
             Bencodable::List(
-                options
-                    .trackers
+                trackers
                     .iter()
                     .map(|t| Bencodable::List(vec![Bencodable::Str(t.clone())]))
                     .collect(),
             ),
         );
     }
-    if let Some(c) = &options.comment {
-        root.set("comment", Bencodable::Str(c.clone()));
+    if let Some(c) = comment {
+        root.set("comment", Bencodable::Str(c.to_string()));
     }
-    if let Some(cb) = &options.created_by {
-        root.set("created by", Bencodable::Str(cb.clone()));
+    if let Some(cb) = created_by {
+        root.set("created by", Bencodable::Str(cb.to_string()));
     }
-    match options.creation_date {
+    match creation_date {
         CreationDate::Now => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -423,14 +524,12 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
         CreationDate::Omit => {}
         CreationDate::At(t) => root.set("creation date", Bencodable::Int(t)),
     }
-    // Raw bencoded info-dict bytes, emitted as-is (reference: root.set("info", infoBytes)).
-    // bencode_raw_string would prepend "<len>:" and store info as a byte string.
     root.set("info", Bencodable::Bytes(info_bytes.clone()));
-    root.set("piece layers", Bencodable::Bytes(bencode_binary_key_dict(&piece_layers)));
-    if !options.url_list.is_empty() {
+    root.set("piece layers", Bencodable::Bytes(bencode_binary_key_dict(&hashed.piece_layers)));
+    if !url_list.is_empty() {
         root.set(
             "url-list",
-            Bencodable::List(options.url_list.iter().map(|u| Bencodable::Str(u.clone())).collect()),
+            Bencodable::List(url_list.iter().map(|u| Bencodable::Str(u.clone())).collect()),
         );
     }
     let torrent = bencode(&root);
@@ -439,11 +538,10 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
         info_hash_hex: Some(info_hash_v1.clone()),
         info_hash_v2_hex: Some(info_hash_v2.clone()),
         name: Some(name.to_string()),
-        trackers: options.trackers.clone(),
-        web_seeds: options.url_list.clone(),
-        length: Some(total_length as u64),
-    })
-    .map_err(|e| e)?;
+        trackers: trackers.to_vec(),
+        web_seeds: url_list.to_vec(),
+        length: Some(hashed.total_length as u64),
+    })?;
 
     Ok(HybridTorrent {
         name: name.to_string(),
@@ -453,10 +551,45 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
         info_hash_v2,
         torrent,
         info_bytes,
-        files: entries,
-        total_length,
+        files: hashed.entries.clone(),
+        total_length: hashed.total_length,
         magnet,
     })
+}
+
+/// Encode a dict whose keys are raw bytes (BEP-52 `piece layers`).
+fn bencode_binary_key_dict(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut sorted: Vec<&(Vec<u8>, Vec<u8>)> = entries.iter().collect();
+    sorted.sort_by(|x, y| compare_bytes(&x.0, &y.0));
+    let mut out = vec![b'd'];
+    for (k, v) in sorted {
+        out.extend(bencode(&bencode_raw_string(k)));
+        out.extend(bencode(&bencode_raw_string(v)));
+    }
+    out.push(b'e');
+    out
+}
+
+/// Build a hybrid v1+v2 torrent, streaming every file once (1 MiB constant buffer).
+pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTorrent, String> {
+    let name = options.name.as_str();
+    if name.is_empty() || name.contains('/') {
+        return Err(format!("hybrid torrent: invalid name \"{name}\""));
+    }
+    let hashed = hash_hybrid_files(&options.files, options.piece_length, options.sha256)?;
+    assemble_hybrid_torrent(
+        &hashed,
+        name,
+        options.pad_last_file,
+        options.pad_style,
+        options.force_multi_file,
+        &options.trackers,
+        &options.url_list,
+        options.comment.as_deref(),
+        options.created_by.as_deref(),
+        options.creation_date,
+        options.private,
+    )
 }
 
 /// Heuristic piece length for v2/hybrid: aim for ~1500–3000 pieces, clamped
@@ -469,11 +602,15 @@ pub fn suggest_piece_length(total_bytes: usize) -> usize {
     pl
 }
 
-/// PirateFace PACKING_SPEC v1 piece length ladder: [256 KiB, 64 MiB] <= 2000 pieces.
+/// PirateFace / Packing Standard v1.1 piece length ladder: [256 KiB, 64 MiB] <= 2000 pieces,
+/// stepping up to 256 MiB if > 57,000 pieces.
 pub fn pirate_face_piece_length(total_bytes: u64) -> usize {
     let mut pl: u64 = 256 * 1024;
     let max_pl: u64 = 64 * 1024 * 1024;
     while pl < max_pl && total_bytes / pl > 2000 {
+        pl *= 2;
+    }
+    while total_bytes / pl > 57_000 && pl < 256 * 1024 * 1024 {
         pl *= 2;
     }
     pl as usize

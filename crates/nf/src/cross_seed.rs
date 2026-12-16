@@ -678,42 +678,28 @@ fn find_existing_torrent(roots: &[ScanRoot], info_hash_hex: &str) -> Option<Vec<
     None
 }
 
-/// rebuild the torrent from the event + matched local files (cross-seed.ts
-/// matchTorrent fallback) and verify the v1 infohash against the event.
-fn rebuild_torrent(
-    parsed: &nf_core::nip35::ParsedModelEvent,
-    by_hash: &HashMap<String, LocalMatchedFile>,
-) -> Result<nf_core::hybrid::HybridTorrent, String> {
-    let name = parsed.model_id.replace('/', "-");
-    let mut files = Vec::new();
-    for f in &parsed.files {
-        let hash = f
-            .sha256
-            .as_ref()
-            .ok_or_else(|| format!("cross-seed: missing sha256 for {}", f.name))?;
-        let local = by_hash
-            .get(&hash.to_lowercase())
-            .ok_or_else(|| format!("cross-seed: missing matched file for {}", f.name))?;
-        files.push(nf_core::hybrid::HybridFileSource {
-            path: f.name.clone(),
-            source: nf_core::hybrid::FileSource::Path(local.abs_path.clone()),
-            length: Some(f.size as usize),
-        });
+/// Check for a cached `<swarm_dir>/<infohash>.torrent` matching the event infohash.
+fn find_cached_torrent(swarm_dir: &Path, info_hash_hex: &str) -> Option<Vec<u8>> {
+    let want = info_hash_hex.to_lowercase();
+    let cache = swarm_dir.join(format!("{want}.torrent"));
+    let bytes = std::fs::read(&cache).ok()?;
+    if torrent_infohash(&bytes).as_deref() == Some(want.as_str()) {
+        Some(bytes)
+    } else {
+        None
     }
-    nf_core::hybrid::create_hybrid_torrent(&nf_core::hybrid::HybridTorrentOptions {
-        name,
-        files,
-        piece_length: 16384,
-        trackers: Vec::new(),
-        url_list: parsed.web_seeds.clone(),
-        comment: None,
-        created_by: None,
-        creation_date: nf_core::hybrid::CreationDate::Omit,
-        private: false,
-        pad_last_file: true,
-        sha256: false,
-        ..Default::default()
-    })
+}
+
+/// Rebuild the torrent from the staged symlink tree via `seed::match_torrent`
+/// (handles Packing Standard v1.1, OpenFace, and libtorrent schedules in a
+/// single streaming 1 MiB pass per unique piece length).
+fn rebuild_torrent(
+    swarm_dir: &Path,
+    parsed: &nf_core::nip35::ParsedModelEvent,
+) -> Result<Option<Vec<u8>>, String> {
+    let (matched, _tried) =
+        crate::seed::match_torrent(swarm_dir, parsed, &crate::seed::MatchOptions::default())?;
+    Ok(matched.map(|m| m.torrent))
 }
 
 fn result_json(
@@ -842,16 +828,18 @@ fn scan_once(
                 continue;
             }
         };
-        // torrent bytes: existing .torrent matching the infohash, else rebuild
-        let torrent = match find_existing_torrent(roots, &parsed.info_hash_hex) {
+        // torrent bytes: cached <swarm_dir>/<infohash>.torrent, existing .torrent in scan roots, else streaming rebuild via match_torrent
+        let torrent = match find_cached_torrent(&swarm_dir, &parsed.info_hash_hex)
+            .or_else(|| find_existing_torrent(roots, &parsed.info_hash_hex))
+        {
             Some(bytes) => bytes,
-            None => match rebuild_torrent(parsed, &by_hash) {
-                Ok(t) if t.info_hash_v1 == parsed.info_hash_hex.to_lowercase() => {
+            None => match rebuild_torrent(&swarm_dir, parsed) {
+                Ok(Some(bytes)) => {
                     let cache = swarm_dir.join(format!("{}.torrent", parsed.info_hash_hex.to_lowercase()));
-                    let _ = std::fs::write(&cache, &t.torrent);
-                    t.torrent
+                    let _ = std::fs::write(&cache, &bytes);
+                    bytes
                 }
-                Ok(_) => {
+                Ok(None) => {
                     failed_swarm_fingerprints.insert(hash_key, fp);
                     results.push(result_json(
                         parsed,

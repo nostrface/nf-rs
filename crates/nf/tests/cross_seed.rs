@@ -682,3 +682,111 @@ fn cross_seed_no_stores_json_keys() {
     );
 }
 
+#[test]
+fn cross_seed_rebuilds_packing_v11_without_existing_torrent_and_caches() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let store = temp_store("packing-v11-store");
+    let staging = temp_store("packing-v11-staging");
+
+    let weights: Vec<u8> = (0..300_000).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+    let cfg: Vec<u8> = b"{\"arch\":\"llama\"}\n".to_vec();
+    std::fs::write(store.join("model.safetensors"), &weights).unwrap();
+    std::fs::write(store.join("config.json"), &cfg).unwrap();
+
+    let rev = "abcdef1234567890abcdef1234567890abcdef12";
+    let torrent = nf_core::hybrid::create_hybrid_torrent(&nf_core::hybrid::HybridTorrentOptions {
+        name: format!("org--demo@{}", &rev[..12]),
+        piece_length: nf_core::hybrid::pirate_face_piece_length((weights.len() + cfg.len()) as u64),
+        pad_last_file: true,
+        pad_style: nf_core::hybrid::PadStyle::Indexed,
+        creation_date: nf_core::hybrid::CreationDate::Omit,
+        files: vec![
+            nf_core::hybrid::HybridFileSource {
+                path: "model.safetensors".into(),
+                source: nf_core::hybrid::FileSource::Bytes(weights.clone()),
+                length: Some(weights.len()),
+            },
+            nf_core::hybrid::HybridFileSource {
+                path: "config.json".into(),
+                source: nf_core::hybrid::FileSource::Bytes(cfg.clone()),
+                length: Some(cfg.len()),
+            },
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    // Intentionally DO NOT write any .torrent file into `store`!
+    let mut sk = [0u8; 32];
+    sk[31] = 7;
+    let ev = nf_core::nip35::create_model_event(
+        &nf_core::nip35::ModelPublishInput {
+            title: "org/demo".into(),
+            model_id: "org/demo".into(),
+            info_hash_hex: torrent.info_hash_v1.clone(),
+            info_hash_v2_hex: Some(torrent.info_hash_v2.clone()),
+            model_type: Some(nf_core::nip35::ModelType::Model),
+            revision: Some(rev.into()),
+            upstream: None,
+            license: Some("apache-2.0".into()),
+            architecture: None,
+            quantization: None,
+            params: None,
+            formats: vec!["safetensors".into()],
+            total_size: Some((weights.len() + cfg.len()) as u64),
+            files: vec![
+                nf_core::nip35::ModelFile {
+                    name: "model.safetensors".into(),
+                    size: weights.len() as u64,
+                    sha256: Some(sha256_hex(&weights)),
+                    pieces_root: None,
+                },
+                nf_core::nip35::ModelFile {
+                    name: "config.json".into(),
+                    size: cfg.len() as u64,
+                    sha256: Some(sha256_hex(&cfg)),
+                    pieces_root: None,
+                },
+            ],
+            trackers: vec![],
+            web_seeds: vec![],
+            flat_web_seeds: vec![],
+            ipfs_cids: vec![],
+            categories: vec!["pirateface".into()],
+            description: Some("packing v1.1 test".into()),
+            seeders: None,
+            leechers: None,
+            created_at: Some(1700000000),
+        },
+        &sk,
+    )
+    .expect("event");
+
+    let ev_val = serde_json::to_value(&ev).unwrap();
+    let transport = MockTransport::with_models(vec![ev_val]);
+    let port = free_port();
+    let (code, out) = run(
+        &[
+            "cross-seed",
+            "--dir",
+            store.to_str().unwrap(),
+            "--staging-dir",
+            staging.to_str().unwrap(),
+            "--relay",
+            "ws://127.0.0.1:9",
+            "--no-dht",
+            "--torrent-port",
+            &port.to_string(),
+            "--seed-time",
+            "150ms",
+        ],
+        &transport,
+    );
+    assert_eq!(code, 0, "cross-seed Packing v1.1 rebuild failed:\n{out}");
+    let values = parse_json_stream(&out);
+    assert!(values[0]["seedingCount"].as_u64().unwrap_or(0) == 1, "expected 1 seeded swarm:\n{out}");
+    let cached = staging
+        .join(&torrent.info_hash_v1)
+        .join(format!("{}.torrent", torrent.info_hash_v1));
+    assert!(cached.exists(), "expected cached torrent at {}", cached.display());
+}
+

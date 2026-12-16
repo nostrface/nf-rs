@@ -18,6 +18,10 @@ use librqbit::{
 
 use crate::util::EngineOptions;
 
+/// Sensible default peer cap when `--max-conns` is omitted, preventing
+/// unbounded socket / piece-buffer RSS growth on long-running seed daemons.
+const DEFAULT_MAX_CONNS: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct RqbitEngineOptions {
     pub listen_port: Option<u16>,
@@ -181,6 +185,8 @@ impl RqbitEngine {
             None
         };
 
+        let peer_limit = opts.max_conns.or(Some(DEFAULT_MAX_CONNS));
+
         let session_opts = SessionOptions {
             dht,
             disable_trackers: opts.disable_trackers,
@@ -199,7 +205,7 @@ impl RqbitEngine {
                 upload_bps: to_nonzero_u32(opts.upload_limit),
                 download_bps: to_nonzero_u32(opts.download_limit),
             },
-            peer_limit: opts.max_conns,
+            peer_limit,
             ..Default::default()
         };
 
@@ -210,7 +216,7 @@ impl RqbitEngine {
         Ok(Self {
             rt,
             session,
-            max_conns: opts.max_conns,
+            max_conns: peer_limit,
         })
     }
 
