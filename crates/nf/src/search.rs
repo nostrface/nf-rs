@@ -29,7 +29,7 @@ fn search_hit_json(parsed: &nf_core::nip35::ParsedModelEvent) -> Value {
         .collect();
     // search.ts:53-69 — SearchHit has NO webSeedEntries key (info.ts spreads the
     // full parsed event, so webSeedEntries stays on the info output only).
-    json!({
+    let mut v = json!({
         "title": parsed.title,
         "modelId": parsed.model_id,
         "license": parsed.license,
@@ -47,7 +47,13 @@ fn search_hit_json(parsed: &nf_core::nip35::ParsedModelEvent) -> Value {
         "ipfsCids": parsed.ipfs_cids,
         "pubkey": parsed.event.pubkey,
         "created_at": parsed.event.created_at,
-    })
+    });
+    if let Some(ref oap_id) = parsed.oap_content_id {
+        v.as_object_mut()
+            .unwrap()
+            .insert("oapContentId".into(), json!(oap_id));
+    }
+    v
 }
 
 /// info.ts output (info.ts:46-72): {..., ...latest, magnet, event}
@@ -100,7 +106,13 @@ pub fn run_search(
     let mut matches: Vec<Value> = Vec::new();
     for parsed in &events {
         if !tokens.is_empty() {
-            let haystack = format!("{} {}", parsed.title, parsed.model_id).to_lowercase();
+            let haystack = format!(
+                "{} {} {}",
+                parsed.title,
+                parsed.model_id,
+                parsed.oap_content_id.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
             let all = tokens
                 .iter()
                 .all(|t| haystack.contains(t.as_str()));
@@ -129,11 +141,30 @@ pub fn run_info(
     transport: &dyn RelayTransport,
     out: &mut dyn Write,
 ) -> Res<i32> {
-    let filter = json!({"#d": [model_id]});
-    let events = query_model_events(transport, relays, filter, 30_000)?;
+    let target_lower = model_id.trim().to_ascii_lowercase();
+    let by_oap = nf_core::oap::is_valid_oap_content_id(&target_lower);
+    let events = if by_oap {
+        let direct = query_model_events(transport, relays, json!({"#i": [&target_lower]}), 30_000)?;
+        if direct.is_empty() {
+            query_model_events(transport, relays, json!({"limit": 1000}), 30_000)?
+        } else {
+            direct
+        }
+    } else {
+        query_model_events(transport, relays, json!({"#d": [model_id]}), 30_000)?
+    };
     let latest = events
         .iter()
-        .filter(|e| e.model_id == model_id)
+        .filter(|e| {
+            if by_oap {
+                e.oap_content_id
+                    .as_deref()
+                    .map(|id| id.eq_ignore_ascii_case(&target_lower))
+                    .unwrap_or(false)
+            } else {
+                e.model_id == model_id
+            }
+        })
         .max_by_key(|e| e.event.created_at);
     let Some(latest) = latest else {
         return Err(format!("no kind-2003 event found for {model_id}").into());

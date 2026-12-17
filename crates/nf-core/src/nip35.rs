@@ -11,6 +11,7 @@
 //!   ["seeders", n]?, ["leechers", n]?
 
 use crate::event::{finalize_event, verify_event, Event, EventTemplate};
+use crate::oap::{compute_oap_tree_sha256, compute_oap_tree_sha256_parsed, is_valid_oap_content_id};
 
 pub const MODEL_EVENT_KIND: u32 = 2003;
 
@@ -183,6 +184,17 @@ fn is_hex_len(s: &str, n: usize) -> bool {
 }
 
 pub fn build_model_tags(input: &ModelPublishInput) -> Result<Vec<Vec<String>>, String> {
+    build_model_tags_with_oap_id(input, None)
+}
+
+/// Build NIP-35 `kind:2003` tags with an optional explicit OAP content ID override:
+/// - `None`: compute `oap:tree:sha256:<hex>` from `input.files` when complete
+/// - `Some(Some(id))`: emit `["i", id]` explicitly (e.g. precomputed before >440 KiB compaction)
+/// - `Some(None)`: suppress `["i", "oap:..."]`
+pub fn build_model_tags_with_oap_id(
+    input: &ModelPublishInput,
+    oap_content_id_override: Option<Option<&str>>,
+) -> Result<Vec<Vec<String>>, String> {
     let info_hash_hex = input.info_hash_hex.to_lowercase();
     if !is_hex_len(&info_hash_hex, 40) && !is_hex_len(&info_hash_hex, 64) {
         return Err(format!("buildModelTags: invalid infohash \"{}\"", input.info_hash_hex));
@@ -203,6 +215,20 @@ pub fn build_model_tags(input: &ModelPublishInput) -> Result<Vec<Vec<String>>, S
             return Err(format!("buildModelTags: invalid v2 infohash \"{}\"", input.info_hash_v2_hex.as_deref().unwrap_or("")));
         }
         tags.push(vec!["i".into(), format!("btmh:1220{v2}")]);
+    }
+    let resolved_oap_id = match oap_content_id_override {
+        None => compute_oap_tree_sha256(&input.files),
+        Some(None) => None,
+        Some(Some(raw)) => {
+            let clean = raw.trim().to_ascii_lowercase();
+            if !is_valid_oap_content_id(&clean) {
+                return Err(format!("buildModelTags: invalid OAP content ID \"{raw}\""));
+            }
+            Some(clean)
+        }
+    };
+    if let Some(oap_id) = resolved_oap_id {
+        tags.push(vec!["i".into(), oap_id]);
     }
     tags.push(vec!["type".into(), input.model_type.unwrap_or(ModelType::Model).as_str().to_string()]);
     if let Some(r) = &input.revision {
@@ -277,7 +303,16 @@ pub fn build_model_tags(input: &ModelPublishInput) -> Result<Vec<Vec<String>>, S
 
 /// Create and sign a kind-2003 event.
 pub fn create_model_event(input: &ModelPublishInput, secret_key: &[u8; 32]) -> Result<Event, String> {
-    let tags = build_model_tags(input)?;
+    create_model_event_with_oap_id(input, None, secret_key)
+}
+
+/// Create and sign a kind-2003 event with an optional explicit OAP content ID override.
+pub fn create_model_event_with_oap_id(
+    input: &ModelPublishInput,
+    oap_content_id_override: Option<Option<&str>>,
+    secret_key: &[u8; 32],
+) -> Result<Event, String> {
+    let tags = build_model_tags_with_oap_id(input, oap_content_id_override)?;
     let template = EventTemplate {
         kind: MODEL_EVENT_KIND,
         created_at: input.created_at.unwrap_or_else(now_secs),
@@ -310,6 +345,8 @@ pub struct ParsedModelEvent {
     pub info_hash_hex: String,
     /// v2 infohash (64 hex) from `["i", "btmh:1220…"]`
     pub info_hash_v2: Option<String>,
+    /// OAP v0.5 content ID (`oap:tree:sha256:<hex>`) from `["i", "oap:..."]` or complete file SHA-256s
+    pub oap_content_id: Option<String>,
     /// "model" unless the event says `["type", "dataset"]`
     pub model_type: ModelType,
     pub revision: Option<String>,
@@ -419,28 +456,39 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
     }
 
     let mut info_hash_v2: Option<String> = None;
+    let mut oap_content_id: Option<String> = None;
     for t in by_tag("i") {
         if let Some(v) = t.get(1) {
             let v = v.to_lowercase();
-            if let Some(rest) = v.strip_prefix("btmh:1220") {
-                if is_hex_len(rest, 64) {
-                    info_hash_v2 = Some(rest.to_string());
-                    break;
+            if info_hash_v2.is_none() {
+                if let Some(rest) = v.strip_prefix("btmh:1220") {
+                    if is_hex_len(rest, 64) {
+                        info_hash_v2 = Some(rest.to_string());
+                        continue;
+                    }
                 }
+            }
+            if oap_content_id.is_none() && is_valid_oap_content_id(&v) {
+                oap_content_id = Some(v);
             }
         }
     }
-
     let model_type = if first("type").as_deref() == Some("dataset") {
         ModelType::Dataset
     } else {
         ModelType::Model
     };
 
-    let total_size = match first("size") {
-        Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<u64>().unwrap_or(0),
-        _ => files.iter().map(|f| f.size).sum(),
+    let files_total_size: u64 = files.iter().map(|f| f.size).sum();
+    let (total_size, has_explicit_size) = match first("size") {
+        Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            (s.parse::<u64>().unwrap_or(0), true)
+        }
+        _ => (files_total_size, false),
     };
+    if oap_content_id.is_none() && (!has_explicit_size || files_total_size == total_size) {
+        oap_content_id = compute_oap_tree_sha256_parsed(&files);
+    }
 
     let web_seed_entries: Vec<WebSeed> = by_tag("webseed")
         .iter()
@@ -484,6 +532,7 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
         model_id,
         info_hash_hex: info_hash_hex.to_lowercase(),
         info_hash_v2,
+        oap_content_id,
         model_type,
         revision,
         upstream: first("upstream"),

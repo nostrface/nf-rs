@@ -58,8 +58,21 @@ fn resolve_event_owned(
     relays: &[String],
     transport: &dyn RelayTransport,
 ) -> Result<nf_core::nip35::ParsedModelEvent, Value> {
-    let events = query_model_events(transport, relays, json!({"#d": [model_id]}), 30_000)
-        .map_err(|e| json!({"ok": false, "error": e}))?;
+    let target_lower = model_id.trim().to_ascii_lowercase();
+    let by_oap = nf_core::oap::is_valid_oap_content_id(&target_lower);
+    let events = if by_oap {
+        let direct = query_model_events(transport, relays, json!({"#i": [&target_lower]}), 30_000)
+            .map_err(|e| json!({"ok": false, "error": e}))?;
+        if direct.is_empty() {
+            query_model_events(transport, relays, json!({"limit": 1000}), 30_000)
+                .map_err(|e| json!({"ok": false, "error": e}))?
+        } else {
+            direct
+        }
+    } else {
+        query_model_events(transport, relays, json!({"#d": [model_id]}), 30_000)
+            .map_err(|e| json!({"ok": false, "error": e}))?
+    };
     let author_set: std::collections::HashSet<String> = authors
         .iter()
         .map(|a| crate::cross_seed::normalize_author_key(a))
@@ -70,7 +83,16 @@ fn resolve_event_owned(
     let mut candidates: Vec<nf_core::nip35::ParsedModelEvent> = Vec::new();
     let mut available_revisions: Vec<String> = Vec::new();
     for ev in events {
-        if ev.model_id != model_id {
+        if by_oap {
+            let matched = ev
+                .oap_content_id
+                .as_deref()
+                .map(|id| id.eq_ignore_ascii_case(&target_lower))
+                .unwrap_or(false);
+            if !matched {
+                continue;
+            }
+        } else if ev.model_id != model_id {
             continue;
         }
         if !author_set.is_empty() && !author_set.contains(&ev.event.pubkey.to_ascii_lowercase()) {
@@ -1861,15 +1883,28 @@ fn command_json(plan: &RuntimePlan) -> Value {
 /// manifest, verify/pull the weights with SHA-256 gates, plan a local
 /// runtime and launch it with inherited stdio, returning its exit code.
 pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn Write) -> Res<i32> {
-    // resolve target: 40/64 hex → infohash, else model id
-    let is_hex = input.target.len() == 40 || input.target.len() == 64;
+    // resolve target: 40/64 hex → infohash, oap:tree|blob:... → OAP content ID, else model id
+    let target_trimmed = input.target.trim();
+    let target_lower = target_trimmed.to_ascii_lowercase();
+    let is_hex = (target_trimmed.len() == 40 || target_trimmed.len() == 64)
+        && target_trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_oap = nf_core::oap::is_valid_oap_content_id(&target_lower);
     let events = query_model_events(transport, &input.relays, json!({}), 30_000)
         .map_err(|e| format!("run: query relays: {e}"))?;
     let parsed = events.iter().find(|e| {
         if is_hex {
-            e.info_hash_hex == input.target || e.info_hash_v2.as_deref() == Some(input.target.as_str())
+            e.info_hash_hex.eq_ignore_ascii_case(target_trimmed)
+                || e.info_hash_v2
+                    .as_deref()
+                    .map(|v2| v2.eq_ignore_ascii_case(target_trimmed))
+                    .unwrap_or(false)
+        } else if is_oap {
+            e.oap_content_id
+                .as_deref()
+                .map(|id| id.eq_ignore_ascii_case(&target_lower))
+                .unwrap_or(false)
         } else {
-            e.model_id == input.target
+            e.model_id == target_trimmed
         }
     });
     let Some(parsed) = parsed else {

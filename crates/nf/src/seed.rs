@@ -447,11 +447,36 @@ pub fn run_seed(
     transport: &dyn RelayTransport,
     out: &mut dyn Write,
 ) -> Res<i32> {
-    let events = query_model_events(transport, &input.relays, json!({"#d": [input.model_id]}), 30_000)?;
+    let target_lower = input.model_id.trim().to_ascii_lowercase();
+    let by_oap = nf_core::oap::is_valid_oap_content_id(&target_lower);
+    let events = if by_oap {
+        let direct = query_model_events(transport, &input.relays, json!({"#i": [&target_lower]}), 30_000)?;
+        if direct.is_empty() {
+            query_model_events(transport, &input.relays, json!({"limit": 1000}), 30_000)?
+        } else {
+            direct
+        }
+    } else {
+        query_model_events(transport, &input.relays, json!({"#d": [input.model_id]}), 30_000)?
+    };
     let mut best: Option<&nf_core::nip35::ParsedModelEvent> = None;
     for ev in &events {
-        if ev.model_id != input.model_id {
+        if by_oap {
+            let matched = ev
+                .oap_content_id
+                .as_deref()
+                .map(|id| id.eq_ignore_ascii_case(&target_lower))
+                .unwrap_or(false);
+            if !matched {
+                continue;
+            }
+        } else if ev.model_id != input.model_id {
             continue;
+        }
+        if let Some(rev) = input.revision.as_deref() {
+            if ev.revision.as_deref() != Some(rev) {
+                continue;
+            }
         }
         if best.map(|b| ev.event.created_at > b.event.created_at).unwrap_or(true) {
             best = Some(ev);

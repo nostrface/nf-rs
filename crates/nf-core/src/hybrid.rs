@@ -383,6 +383,7 @@ pub fn assemble_hybrid_torrent(
     let piece_length = hashed.piece_length;
     let single_file =
         !force_multi_file && hashed.entries.len() == 1 && hashed.entries[0].path == name;
+    let force_multi_single = force_multi_file && hashed.entries.len() == 1;
 
     let mut v1_files: Vec<Bencodable> = Vec::new();
     let mut file_tree = Bencodable::Dict(Vec::new());
@@ -391,7 +392,7 @@ pub fn assemble_hybrid_torrent(
     for (idx, entry) in hashed.entries.iter().enumerate() {
         let is_last = idx == hashed.entries.len() - 1;
         let dlen = entry.length;
-        let pad = if single_file || (is_last && !pad_last_file) {
+        let pad = if single_file || force_multi_single || (is_last && !pad_last_file) {
             0
         } else {
             pad_length(dlen, piece_length)
@@ -470,7 +471,7 @@ pub fn assemble_hybrid_torrent(
         }
     }
 
-    let pieces_concat: &[u8] = if single_file || !pad_last_file {
+    let pieces_concat: &[u8] = if single_file || force_multi_single || !pad_last_file {
         &hashed.v1_pieces_unpadded
     } else {
         &hashed.v1_pieces_padded
@@ -595,22 +596,24 @@ pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTor
 /// Heuristic piece length for v2/hybrid: aim for ~1500–3000 pieces, clamped
 /// to [16 KiB, 16 MiB], always a power of two.
 pub fn suggest_piece_length(total_bytes: usize) -> usize {
-    let mut pl = 16 * 1024usize;
-    while pl < 16 * 1024 * 1024 && total_bytes / pl > 2000 {
+    let total = total_bytes as u128;
+    let mut pl: u128 = 16 * 1024;
+    while pl < 16 * 1024 * 1024 && total > 2000 * pl {
         pl *= 2;
     }
-    pl
+    pl as usize
 }
 
-/// PirateFace / Packing Standard v1.1 piece length ladder: [256 KiB, 64 MiB] <= 2000 pieces,
-/// stepping up to 256 MiB if > 57,000 pieces.
+/// PirateFace / Packing Standard v1.1 / OAP v0.6 §6 piece length ladder:
+/// exact integer comparisons (`total_bytes > 2000 * pl`, `total_bytes > 57_000 * pl`).
 pub fn pirate_face_piece_length(total_bytes: u64) -> usize {
-    let mut pl: u64 = 256 * 1024;
-    let max_pl: u64 = 64 * 1024 * 1024;
-    while pl < max_pl && total_bytes / pl > 2000 {
+    let total = total_bytes as u128;
+    let mut pl: u128 = 256 * 1024;
+    let max_pl: u128 = 64 * 1024 * 1024;
+    while pl < max_pl && total > 2000 * pl {
         pl *= 2;
     }
-    while total_bytes / pl > 57_000 && pl < 256 * 1024 * 1024 {
+    while pl < 256 * 1024 * 1024 && total > 57_000 * pl {
         pl *= 2;
     }
     pl as usize

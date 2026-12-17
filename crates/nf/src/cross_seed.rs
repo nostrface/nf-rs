@@ -348,8 +348,14 @@ fn filter_eligible_events(
             }
         }
         if let Some(f) = &filter_lower {
+            let oap_match = parsed
+                .oap_content_id
+                .as_ref()
+                .is_some_and(|id| id.to_lowercase().contains(f));
             if !parsed.title.to_lowercase().contains(f)
                 && !parsed.model_id.to_lowercase().contains(f)
+                && !parsed.info_hash_hex.to_lowercase().contains(f)
+                && !oap_match
             {
                 continue;
             }
@@ -365,6 +371,11 @@ fn filter_eligible_events(
                 })
         });
         if !valid {
+            continue;
+        }
+        // Skip compacted >440 KiB archiver events whose inline file list was truncated.
+        let inline_files_total: u64 = parsed.files.iter().map(|f| f.size).sum();
+        if parsed.total_size > 0 && inline_files_total < parsed.total_size {
             continue;
         }
         let key = parsed.info_hash_hex.to_lowercase();
