@@ -63,7 +63,7 @@ fn resolve_event_owned(
     let events = if by_oap {
         let direct = query_model_events(transport, relays, json!({"#i": [&target_lower]}), 30_000)
             .map_err(|e| json!({"ok": false, "error": e}))?;
-        if direct.is_empty() {
+        if !direct.iter().any(|e| e.oap_content_id.as_deref() == Some(target_lower.as_str())) {
             query_model_events(transport, relays, json!({"limit": 1000}), 30_000)
                 .map_err(|e| json!({"ok": false, "error": e}))?
         } else {
@@ -373,6 +373,7 @@ pub fn run_download(
             "revision": parsed.revision,
             "infoHash": parsed.info_hash_hex,
             "infoHashV2": parsed.info_hash_v2,
+            "oapContentId": parsed.oap_content_id,
             "magnet": crate::search::parsed_event_json(&parsed).get("magnet"),
             "files": files_json,
             "warnings": [],
@@ -401,7 +402,7 @@ pub fn run_download(
         // landing and resuming / re-running under --no-p2p without re-downloading).
         if let Some(dest) = safe_join(dir, &f.name) {
             if let Ok(meta) = std::fs::metadata(&dest) {
-                if meta.is_file() {
+                if meta.is_file() && meta.len() == f.size {
                     if let Ok(actual) = nf_core::verify::sha256_file(dest.to_string_lossy().as_ref()) {
                         if actual == expected.to_lowercase() {
                             if progress_enabled(meta.len()) {
@@ -436,7 +437,7 @@ pub fn run_download(
                     continue;
                 }
             };
-            if crate::util::sha256_hex_bytes(bytes) == expected.to_lowercase() {
+            if bytes.len() as u64 == f.size && crate::util::sha256_hex_bytes(bytes) == expected.to_lowercase() {
                 if let Some(parent) = dest.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -476,7 +477,7 @@ pub fn run_download(
         let mut done = false;
         for url in candidates {
             match download_file_http_sized(&url, &dest, expected, Some(f.size)) {
-                Ok(r) if r.verified => {
+                Ok(r) if r.verified && r.size == f.size => {
                     results.push(json!({
                         "name": f.name,
                         "status": "verified",
@@ -606,6 +607,7 @@ pub fn run_download(
         "revision": parsed.revision,
         "infoHash": parsed.info_hash_hex,
         "infoHashV2": parsed.info_hash_v2,
+        "oapContentId": parsed.oap_content_id,
         "magnet": crate::search::parsed_event_json(&parsed).get("magnet"),
         "p2p": p2p_report,
         "results": results,
@@ -1846,7 +1848,7 @@ fn verify_against_event(ev: &nf_core::nip35::ParsedModelEvent, model_dir: &Path)
                 match nf_core::verify::verify_file(&dest.to_string_lossy(), expected) {
                     Ok(r) => out.push(json!({
                         "name": f.name,
-                        "status": r.status.as_str(),
+                        "status": if st.len() == f.size { r.status.as_str() } else { "tampered" },
                         "expected": expected,
                         "actual": r.actual,
                         "size": st.len(),
@@ -1889,8 +1891,18 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
     let is_hex = (target_trimmed.len() == 40 || target_trimmed.len() == 64)
         && target_trimmed.bytes().all(|b| b.is_ascii_hexdigit());
     let is_oap = nf_core::oap::is_valid_oap_content_id(&target_lower);
-    let events = query_model_events(transport, &input.relays, json!({}), 30_000)
-        .map_err(|e| format!("run: query relays: {e}"))?;
+    let events = if is_oap {
+        match resolve_event_owned(&target_lower, input.revision.as_deref(), &input.authors, &input.relays, transport) {
+            Ok(event) => vec![event],
+            Err(error) => {
+                write_json_pretty(out, &error);
+                return Ok(1);
+            }
+        }
+    } else {
+        query_model_events(transport, &input.relays, json!({}), 30_000)
+            .map_err(|e| format!("run: query relays: {e}"))?
+    };
     let parsed = events.iter().find(|e| {
         if is_hex {
             e.info_hash_hex.eq_ignore_ascii_case(target_trimmed)
@@ -2000,7 +2012,7 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
         let mut dl_buf: Vec<u8> = Vec::new();
         let dl_rc = run_download(
             &DownloadInput {
-                model_id: parsed.model_id.clone(),
+                model_id: if is_oap { target_lower.clone() } else { parsed.model_id.clone() },
                 dir: model_dir.to_string_lossy().to_string(),
                 relays: input.relays.clone(),
                 revision: parsed.revision.clone().or_else(|| input.revision.clone()),

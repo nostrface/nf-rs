@@ -1,13 +1,11 @@
 //! Open Archive Protocol (OAP v0.5) tree content identity (`oap:tree:sha256:<hex>`)
-//! and `oap.nostr@1.0` dual-emission event builders (`Kind 3420` & `Kind 33420`).
+//! and discovery constants. See oap_records for native signed records.
 
 use std::cmp::Ordering;
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::event::{finalize_event, pubkey_from_secret, Event, EventTemplate};
-use crate::nip35::{now_secs, ModelFile, ParsedModelFile};
+use crate::nip35::{ModelFile, ParsedModelFile};
 
 pub const OAP_VERSION: &str = "0.5";
 /// Regular NIP-01 append-only kind (1000..9999) so standard relays never overwrite manifests per pubkey.
@@ -257,168 +255,10 @@ pub fn compute_oap_tree_sha256_parsed(files: &[ParsedModelFile]) -> Option<Strin
     compute_oap_tree_from_entries(entries)
 }
 
-// ---------------------------------------------------------------------------
-// OAP Discovery Profile `oap.nostr@1.0`: Kind 13420 & Kind 33420 Builders
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct OapManifestEventInput {
-    pub content_id: String,
-    pub logical_item_id: String,
-    pub publisher_id: Option<String>,
-    /// `"manifest"` (default), `"keyset"`, or `"event"`.
-    pub record_type: Option<String>,
-    /// `"inline"` (default) or `"ref"`.
-    pub mode: Option<String>,
-    /// 64-char hex raw object digest; defaults to SHA-256 of `payload_json`.
-    pub object_id_hex: Option<String>,
-    pub payload_json: String,
-    pub slices: Vec<String>,
-    /// Domain hashtag (`"ai-models"` default).
-    pub domain_tag: Option<String>,
-    pub created_at: Option<i64>,
-}
-
-/// Builds and signs an OAP `oap.nostr@1.0` `Kind 13420` catalog event.
-pub fn create_oap_manifest_event(
-    input: &OapManifestEventInput,
-    secret_key: &[u8; 32],
-) -> Result<Event, String> {
-    if !is_valid_oap_content_id(&input.content_id) {
-        return Err(format!(
-            "create_oap_manifest_event: invalid content_id \"{}\"",
-            input.content_id
-        ));
-    }
-    if input.logical_item_id.trim().is_empty() {
-        return Err("create_oap_manifest_event: logical_item_id is required".into());
-    }
-    let record_type = input.record_type.as_deref().unwrap_or("manifest");
-    let mode = input.mode.as_deref().unwrap_or("inline");
-    let object_hex = match &input.object_id_hex {
-        Some(h) => h.to_ascii_lowercase(),
-        None => hex::encode(Sha256::digest(input.payload_json.as_bytes())),
-    };
-    if !is_lower_hex_64(&object_hex) {
-        return Err(format!(
-            "create_oap_manifest_event: invalid object_id_hex \"{}\"",
-            object_hex
-        ));
-    }
-    let pub_id = input
-        .publisher_id
-        .clone()
-        .unwrap_or_else(|| format!("nostr:pubkey:{}", pubkey_from_secret(secret_key)));
-
-    let mut tags: Vec<Vec<String>> = vec![
-        vec!["oap".into(), OAP_VERSION.into()],
-        vec!["t_oap".into(), record_type.into()],
-        vec!["m".into(), mode.into()],
-        vec!["x".into(), object_hex],
-        vec!["c_oap".into(), input.content_id.clone()],
-        vec!["i_oap".into(), input.logical_item_id.clone()],
-        vec!["p_oap".into(), pub_id],
-    ];
-    for s in &input.slices {
-        if !s.is_empty() {
-            tags.push(vec!["s_oap".into(), s.clone()]);
-        }
-    }
-    let domain_tag = input.domain_tag.as_deref().unwrap_or("ai-models");
-    if !domain_tag.is_empty() {
-        tags.push(vec!["t".into(), domain_tag.into()]);
-    }
-
-    let template = EventTemplate {
-        kind: OAP_MANIFEST_EVENT_KIND,
-        created_at: input.created_at.unwrap_or_else(now_secs),
-        tags,
-        content: input.payload_json.clone(),
-    };
-    Ok(finalize_event(&template, secret_key))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OapLocationEndpoint {
-    pub protocol: String,
-    pub uri: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub priority: Option<u32>,
-}
-
-#[derive(Debug, Clone)]
-pub struct OapLocationEventInput {
-    pub content_id: String,
-    pub announcer_id: Option<String>,
-    pub endpoints: Vec<OapLocationEndpoint>,
-    pub slices: Vec<String>,
-    pub announced_at: Option<i64>,
-    pub expires_at: Option<i64>,
-}
-
-/// Builds and signs an OAP `oap.nostr@1.0` `Kind 33420` addressable location
-/// heartbeat (`d` = `<content_id>:<announcer_id>`).
-pub fn create_oap_location_event(
-    input: &OapLocationEventInput,
-    secret_key: &[u8; 32],
-) -> Result<Event, String> {
-    if !is_valid_oap_content_id(&input.content_id) {
-        return Err(format!(
-            "create_oap_location_event: invalid content_id \"{}\"",
-            input.content_id
-        ));
-    }
-    if input.endpoints.is_empty() {
-        return Err("create_oap_location_event: at least one endpoint is required".into());
-    }
-    let announcer_id = input
-        .announcer_id
-        .clone()
-        .unwrap_or_else(|| format!("nostr:pubkey:{}", pubkey_from_secret(secret_key)));
-    let announced_at = input.announced_at.unwrap_or_else(now_secs);
-    let expires_at = input.expires_at.unwrap_or(announced_at + 7 * 86_400);
-
-    let mut tags: Vec<Vec<String>> = vec![
-        vec!["d".into(), format!("{}:{}", input.content_id, announcer_id)],
-        vec!["oap".into(), OAP_VERSION.into()],
-        vec!["c_oap".into(), input.content_id.clone()],
-        vec!["p_oap".into(), announcer_id.clone()],
-    ];
-    for s in &input.slices {
-        if !s.is_empty() {
-            tags.push(vec!["s_oap".into(), s.clone()]);
-        }
-    }
-    tags.push(vec!["expiration".into(), expires_at.to_string()]);
-
-    let mut payload = serde_json::Map::new();
-    payload.insert("announced_at".into(), serde_json::json!(announced_at));
-    payload.insert("announcer_id".into(), serde_json::json!(announcer_id));
-    payload.insert("content_id".into(), serde_json::json!(input.content_id));
-    payload.insert("endpoints".into(), serde_json::json!(input.endpoints));
-    payload.insert("expires_at".into(), serde_json::json!(expires_at));
-    payload.insert("oap_version".into(), serde_json::json!(OAP_VERSION));
-    if !input.slices.is_empty() {
-        payload.insert("slices".into(), serde_json::json!(input.slices));
-    }
-    payload.insert("type".into(), serde_json::json!("location"));
-
-    let content = serde_json::to_string(&serde_json::Value::Object(payload))
-        .map_err(|e| e.to_string())?;
-
-    let template = EventTemplate {
-        kind: OAP_LOCATION_EVENT_KIND,
-        created_at: announced_at,
-        tags,
-        content,
-    };
-    Ok(finalize_event(&template, secret_key))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::verify_event;
+    use crate::event::{finalize_event, EventTemplate};
     use crate::nip35::{
         create_model_event, create_model_event_with_oap_id, parse_model_event, ModelPublishInput,
         MODEL_EVENT_KIND,
@@ -523,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn kind2003_emits_and_synthesizes_oap_content_id_plus_dual_emission() {
+    fn kind2003_separates_claimed_and_computed_content_ids() {
         let sk = [3u8; 32];
         let ev = create_model_event(
             &ModelPublishInput {
@@ -592,10 +432,18 @@ mod tests {
             &sk,
         )
         .unwrap();
-        assert_eq!(
-            parse_model_event(&compacted).unwrap().oap_content_id.as_deref(),
-            Some(GOLDEN_2_LEAF_OAP_ID)
-        );
+        let partial = parse_model_event(&compacted).unwrap();
+        assert!(partial.oap_content_id.is_none());
+        assert_eq!(partial.claimed_oap_content_id.as_deref(), Some(GOLDEN_2_LEAF_OAP_ID));
+        let wrong = format!("oap:tree:sha256:{}", "1".repeat(64));
+        let mut tags = legacy.tags.clone();
+        tags.push(vec!["i".into(), wrong.clone()]);
+        let conflict = finalize_event(&EventTemplate {
+            kind: MODEL_EVENT_KIND, tags, created_at: legacy.created_at, content: String::new(),
+        }, &sk);
+        let parsed = parse_model_event(&conflict).unwrap();
+        assert_eq!(parsed.oap_content_id.as_deref(), Some(GOLDEN_2_LEAF_OAP_ID));
+        assert_eq!(parsed.claimed_oap_content_id, Some(wrong));
 
         // Legacy truncated kind:2003 event (declared size > inline files sum) leaves oap_content_id None
         let truncated_legacy = finalize_event(
@@ -622,45 +470,5 @@ mod tests {
 
         assert_eq!(OAP_MANIFEST_EVENT_KIND, 3420);
         assert_eq!(OAP_LEGACY_MANIFEST_EVENT_KIND, 13420);
-        let pub_id = format!("oap-pub:blake3:{}", "11".repeat(32));
-        let manifest_ev = create_oap_manifest_event(
-            &OapManifestEventInput {
-                content_id: GOLDEN_2_LEAF_OAP_ID.into(),
-                logical_item_id: "oap-item:ai:unsloth/Qwen4-35B-A3B-GGUF".into(),
-                publisher_id: Some(pub_id.clone()),
-                record_type: None,
-                mode: None,
-                object_id_hex: None,
-                payload_json: format!(
-                    "{{\"content_id\":\"{GOLDEN_2_LEAF_OAP_ID}\",\"oap_version\":\"0.5\",\"type\":\"manifest\"}}"
-                ),
-                slices: vec!["s00".into()],
-                domain_tag: None,
-                created_at: Some(1_735_689_600),
-            },
-            &sk,
-        )
-        .unwrap();
-        assert_eq!(manifest_ev.kind, 3420);
-        assert!(verify_event(&manifest_ev));
-
-        let loc_ev = create_oap_location_event(
-            &OapLocationEventInput {
-                content_id: GOLDEN_2_LEAF_OAP_ID.into(),
-                announcer_id: Some(pub_id.clone()),
-                endpoints: vec![OapLocationEndpoint {
-                    protocol: "bittorrent".into(),
-                    uri: "magnet:?xt=urn:btih:74315edc8eadb7c1473b4d10134190175f932a36".into(),
-                    priority: Some(10),
-                }],
-                slices: vec!["s00".into()],
-                announced_at: Some(1_735_689_600),
-                expires_at: Some(1_736_294_400),
-            },
-            &sk,
-        )
-        .unwrap();
-        assert_eq!(loc_ev.kind, OAP_LOCATION_EVENT_KIND);
-        assert!(verify_event(&loc_ev));
     }
 }

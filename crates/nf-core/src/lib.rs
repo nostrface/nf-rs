@@ -16,6 +16,8 @@ pub mod merkle;
 pub mod metainfo;
 pub mod nip35;
 pub mod oap;
+pub mod oap_records;
+pub use oap_records::{create_oap_archive_events, OapArchive, OapRecords};
 pub mod relay;
 pub mod slices;
 pub mod social;
@@ -37,8 +39,8 @@ pub use nip35::{
 };
 pub use oap::{
     compare_oap_paths_component_wise, compute_oap_tree_sha256, compute_oap_tree_sha256_parsed,
-    create_oap_location_event, create_oap_manifest_event, is_valid_oap_content_id,
-    should_exclude_oap_path, OapLocationEndpoint, OapLocationEventInput, OapManifestEventInput,
+    is_valid_oap_content_id,
+    should_exclude_oap_path,
     OAP_LEGACY_MANIFEST_EVENT_KIND, OAP_LOCATION_EVENT_KIND, OAP_MANIFEST_EVENT_KIND, OAP_VERSION,
 };
 pub use relay::{RelayPool, RelayPoolOptions};

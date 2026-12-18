@@ -52,7 +52,7 @@ pub fn run_verify(event_file: &str, dir: &str, out: &mut dyn Write) -> Res<i32> 
             sha256: f.sha256.clone(),
         })
         .collect();
-    let results = nf_core::verify::verify_model_files(&tags, |name| {
+    let mut results = nf_core::verify::verify_model_files(&tags, |name| {
         crate::download::safe_join(&root, name)
             .unwrap_or_else(|| root.join("__invalid__"))
             .to_string_lossy()
@@ -63,7 +63,14 @@ pub fn run_verify(event_file: &str, dir: &str, out: &mut dyn Write) -> Res<i32> 
     let mut missing = 0u64;
     let mut no_hash = 0u64;
     let mut results_json: Vec<Value> = Vec::new();
-    for r in &results {
+    for (r, file) in results.iter_mut().zip(&parsed.files) {
+        if r.status == nf_core::verify::VerifyStatus::Verified {
+            let size = crate::download::safe_join(&root, &file.name)
+                .and_then(|path| std::fs::metadata(path).ok()).map(|meta| meta.len());
+            if size != Some(file.size) {
+                r.status = nf_core::verify::VerifyStatus::Tampered;
+            }
+        }
         match r.status {
             nf_core::verify::VerifyStatus::Verified => verified += 1,
             nf_core::verify::VerifyStatus::Tampered => tampered += 1,

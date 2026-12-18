@@ -451,7 +451,7 @@ pub fn run_seed(
     let by_oap = nf_core::oap::is_valid_oap_content_id(&target_lower);
     let events = if by_oap {
         let direct = query_model_events(transport, &input.relays, json!({"#i": [&target_lower]}), 30_000)?;
-        if direct.is_empty() {
+        if !direct.iter().any(|e| e.oap_content_id.as_deref() == Some(target_lower.as_str())) {
             query_model_events(transport, &input.relays, json!({"limit": 1000}), 30_000)?
         } else {
             direct
