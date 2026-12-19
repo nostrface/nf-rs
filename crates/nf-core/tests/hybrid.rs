@@ -464,7 +464,7 @@ fn resolve_trackers_explicit_first_defaults_optional() {
         ..Default::default()
     });
     assert_eq!(r[0], DEFAULT_TRACKERS[1]);
-    assert_eq!(DEFAULT_TRACKERS.len(), 4);
+    assert_eq!(DEFAULT_TRACKERS.len(), 5);
 }
 #[test]
 fn hybrid_info_is_raw_dict_and_v1_infohash_matches_sha1_of_info_bytes() {
