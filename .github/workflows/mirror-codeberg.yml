@@ -1,0 +1,43 @@
+name: Mirror to Codeberg
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Codeberg mirror secrets
+        id: check
+        env:
+          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+          CODEBERG_REPO: ${{ secrets.CODEBERG_REPO }}
+        run: |
+          if [ -z "$CODEBERG_TOKEN" ] || [ -z "$CODEBERG_REPO" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "CODEBERG_TOKEN / CODEBERG_REPO not configured; skipping mirror."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout full git history
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push branches and tags to Codeberg
+        if: steps.check.outputs.configured == 'true'
+        env:
+          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+          CODEBERG_REPO: ${{ secrets.CODEBERG_REPO }}
+        run: |
+          git remote add codeberg "https://x-access-token:${CODEBERG_TOKEN}@codeberg.org/${CODEBERG_REPO}.git"
+          git push --force codeberg "refs/heads/main:refs/heads/main"
+          git push --force codeberg --tags
