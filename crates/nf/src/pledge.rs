@@ -15,6 +15,7 @@ use crate::relay::RelayTransport;
 use crate::util::{env_relays, fmt_size, write_json_pretty};
 
 pub const DEFAULT_STATS_URL: &str = "https://nostrface.co/api/stats.json";
+pub const DEFAULT_CATALOG_INDEX_URL: &str = "https://nostrface.co/api/catalog-index.json";
 pub const DEFAULT_DISK_BUDGET_BYTES: u64 = 50 * 1024 * 1024 * 1024; // 50 GiB
 pub const DEFAULT_UPLOAD_LIMIT_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB/s
 pub const DEFAULT_BT_PORT: u32 = 51413;
@@ -316,9 +317,94 @@ pub fn suggested_disk_budget(free_bytes: Option<u64>) -> u64 {
     }
 }
 
-/// fetchStatsArchives (pledge.ts:236-251): archives[] when non-empty, else
-/// topArchives[], else [].
+/// Rehydrate a compact v2 `/catalog-index.json` payload into canonical archive
+/// JSON objects matching the legacy `/stats.json` `archives[]` schema.
+pub fn rehydrate_compact_catalog_value(body: &Value) -> Option<Vec<Value>> {
+    if body.get("v").and_then(|v| v.as_u64()) != Some(2) {
+        return None;
+    }
+    let rows = body.get("rows").and_then(|v| v.as_array())?;
+    let pubkeys: Vec<&str> = body
+        .get("pubkeys")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(|p| p.as_str().unwrap_or("")).collect())
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(r) = row.as_array() else { continue };
+        if r.len() < 25 {
+            continue;
+        }
+        let Some(model_id) = r[0].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(info_hash_hex) = r[3].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let title = r[1].as_str().filter(|s| !s.is_empty()).unwrap_or(model_id);
+        let typ = if r[2].as_i64() == Some(1) { "dataset" } else { "model" };
+        let upstream = if r[14].as_i64() == Some(0) {
+            if typ == "dataset" {
+                Value::String(format!("https://huggingface.co/datasets/{model_id}"))
+            } else {
+                Value::String(format!("https://huggingface.co/{model_id}"))
+            }
+        } else {
+            r[14].clone()
+        };
+        let pubkey = r[15]
+            .as_i64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| pubkeys.get(i).copied())
+            .filter(|s| !s.is_empty());
+        let health_pubkey = r[23]
+            .as_i64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| pubkeys.get(i).copied())
+            .filter(|s| !s.is_empty());
+        let formats = if r[7].is_array() { r[7].clone() } else { json!([]) };
+        let mut obj = serde_json::Map::new();
+        obj.insert("modelId".into(), json!(model_id));
+        obj.insert("title".into(), json!(title));
+        obj.insert("type".into(), json!(typ));
+        obj.insert("infoHashHex".into(), json!(info_hash_hex));
+        obj.insert("infoHashV2".into(), r[4].clone());
+        obj.insert("oapContentId".into(), r[5].clone());
+        obj.insert("totalSize".into(), json!(r[6].as_u64().unwrap_or(0)));
+        obj.insert("formats".into(), formats);
+        obj.insert("license".into(), r[8].clone());
+        obj.insert("architecture".into(), r[9].clone());
+        obj.insert("quantization".into(), r[10].clone());
+        obj.insert("params".into(), r[11].clone());
+        obj.insert("baseModel".into(), r[12].clone());
+        obj.insert("revision".into(), r[13].clone());
+        obj.insert("upstream".into(), upstream);
+        if let Some(pk) = pubkey {
+            obj.insert("pubkey".into(), json!(pk));
+        }
+        obj.insert("hashesPublished".into(), json!(r[16].as_i64() == Some(1)));
+        obj.insert("filesCount".into(), json!(r[17].as_u64().unwrap_or(0)));
+        if let Some(cids) = r[18].as_array().filter(|a| !a.is_empty()) {
+            obj.insert("ipfsCids".into(), Value::Array(cids.clone()));
+        }
+        obj.insert("seeders".into(), json!(r[19].as_i64().unwrap_or(0)));
+        obj.insert("leechers".into(), json!(r[20].as_i64().unwrap_or(0)));
+        obj.insert("completed".into(), r[21].clone());
+        obj.insert("scrapedAt".into(), r[22].clone());
+        obj.insert("healthPubkey".into(), health_pubkey.map(|s| json!(s)).unwrap_or(Value::Null));
+        obj.insert("createdAt".into(), json!(r[24].as_i64().unwrap_or(0)));
+        out.push(Value::Object(obj));
+    }
+    Some(out)
+}
+
+/// fetchStatsArchives (pledge.ts:236-251): compact v2 rows[] when present,
+/// else archives[] when non-empty, else topArchives[], else [].
 pub fn fetch_stats_archives(body: &Value) -> Vec<StatsArchiveEntry> {
+    if let Some(rehydrated) = rehydrate_compact_catalog_value(body) {
+        return rehydrated.iter().filter_map(parse_stats_entry).collect();
+    }
     let arr = body
         .get("archives")
         .and_then(|v| v.as_array())
@@ -884,11 +970,21 @@ pub fn run_pledge(
         .unwrap_or_default();
 
     // fetch stats via injected fetcher (offline) or plain-HTTP degradation
+    let resolved_stats_url = input
+        .stats_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_STATS_URL.to_string());
     let body: Value = match input.stats_fetch {
-        Some(fetch) => fetch(&input.stats_url.clone().unwrap_or_else(|| DEFAULT_STATS_URL.to_string()))
-            .unwrap_or_default(),
-        None => default_fetch_json(&input.stats_url.clone().unwrap_or_else(|| DEFAULT_STATS_URL.to_string()))
-            .unwrap_or_default(),
+        Some(fetch) => fetch(&resolved_stats_url).unwrap_or_default(),
+        None => {
+            if resolved_stats_url == DEFAULT_STATS_URL {
+                default_fetch_json(DEFAULT_CATALOG_INDEX_URL)
+                    .or_else(|_| default_fetch_json(DEFAULT_STATS_URL))
+                    .unwrap_or_default()
+            } else {
+                default_fetch_json(&resolved_stats_url).unwrap_or_default()
+            }
+        }
     };
     let archives = fetch_stats_archives(&body);
 
@@ -1083,4 +1179,101 @@ pub fn default_fetch_json(url: &str) -> Result<Value, String> {
 fn run_download(input: &DownloadInput, transport: &dyn RelayTransport) -> Res<i32> {
     let mut buf: Vec<u8> = Vec::new();
     crate::download::run_download(input, transport, &mut buf)
+}
+
+#[cfg(test)]
+mod compact_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn rehydrates_compact_v2_catalog_for_pledge_and_ui() {
+        let pk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let body = json!({
+            "v": 2,
+            "generatedAt": 1770000000,
+            "pubkeys": [pk],
+            "rows": [
+                [
+                    "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                    null,
+                    0,
+                    "1111111111111111111111111111111111111111",
+                    null,
+                    null,
+                    1073741824u64,
+                    ["safetensors"],
+                    "mit",
+                    "deepseek_v3",
+                    "fp8",
+                    "763B",
+                    null,
+                    "main",
+                    0,
+                    0,
+                    1,
+                    128,
+                    ["bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"],
+                    2,
+                    14,
+                    50,
+                    1769999900,
+                    0,
+                    1769990000
+                ],
+                [
+                    "HuggingFaceFW/fineweb-edu",
+                    "FineWeb Edu",
+                    1,
+                    "2222222222222222222222222222222222222222",
+                    null,
+                    null,
+                    536870912u64,
+                    ["parquet"],
+                    "odc-by",
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    0,
+                    -1,
+                    0,
+                    140,
+                    null,
+                    0,
+                    0,
+                    null,
+                    null,
+                    -1,
+                    1769980000
+                ]
+            ]
+        });
+
+        let objs = rehydrate_compact_catalog_value(&body).expect("v2 rehydration");
+        assert_eq!(objs.len(), 2);
+        assert_eq!(objs[0]["title"], "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        assert_eq!(
+            objs[0]["upstream"],
+            "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214"
+        );
+        assert_eq!(objs[0]["pubkey"], pk);
+        assert_eq!(objs[0]["filesCount"], 128);
+        assert_eq!(objs[0]["ipfsCids"][0], "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi");
+        assert_eq!(objs[1]["type"], "dataset");
+        assert_eq!(
+            objs[1]["upstream"],
+            "https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu"
+        );
+        assert_eq!(objs[1]["hashesPublished"], false);
+
+        let entries = fetch_stats_archives(&body);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].model_id, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        assert_eq!(entries[0].seeders, 2);
+        assert_eq!(entries[0].leechers, 14);
+        assert_eq!(entries[0].hashes_published, Some(true));
+        assert_eq!(entries[0].revision.as_deref(), Some("main"));
+        assert_eq!(entries[1].hashes_published, Some(false));
+    }
 }

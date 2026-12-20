@@ -24,8 +24,8 @@ use crate::cross_seed::{
 use crate::pledge::{
     config_json, default_config_path, default_data_dir, dir_usage_bytes,
     free_disk_bytes, install_autostart, sanitize_model_folder, uninstall_autostart, PledgeConfig,
-    DEFAULT_BT_PORT, DEFAULT_DISK_BUDGET_BYTES, DEFAULT_MAX_CONNS, DEFAULT_STATS_URL,
-    DEFAULT_UPLOAD_LIMIT_BYTES,
+    DEFAULT_BT_PORT, DEFAULT_CATALOG_INDEX_URL, DEFAULT_DISK_BUDGET_BYTES, DEFAULT_MAX_CONNS,
+    DEFAULT_STATS_URL, DEFAULT_UPLOAD_LIMIT_BYTES,
 };
 
 const STATS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -180,19 +180,22 @@ impl UiState {
 
         let fallback = mem_stale.unwrap_or(disk_items);
         let etag_hdr = if fallback.is_empty() { None } else { meta.etag.as_deref() };
-        match fetch_stats_conditional(DEFAULT_STATS_URL, etag_hdr) {
-            Ok(StatsFetchResult::NotModified(new_etag)) => {
-                save_stats_meta(new_etag.or(meta.etag), now);
-                *self.stats_cache.lock().unwrap() = Some((Instant::now(), fallback.clone()));
-                fallback
+        for url in [DEFAULT_CATALOG_INDEX_URL, DEFAULT_STATS_URL] {
+            match fetch_stats_conditional(url, etag_hdr) {
+                Ok(StatsFetchResult::NotModified(new_etag)) => {
+                    save_stats_meta(new_etag.or(meta.etag), now);
+                    *self.stats_cache.lock().unwrap() = Some((Instant::now(), fallback.clone()));
+                    return fallback;
+                }
+                Ok(StatsFetchResult::Updated { raw_body, archives, etag }) if !archives.is_empty() => {
+                    save_stats_disk_cache(&raw_body, etag, now);
+                    *self.stats_cache.lock().unwrap() = Some((Instant::now(), archives.clone()));
+                    return archives;
+                }
+                _ => continue,
             }
-            Ok(StatsFetchResult::Updated { raw_body, archives, etag }) => {
-                save_stats_disk_cache(&raw_body, etag, now);
-                *self.stats_cache.lock().unwrap() = Some((Instant::now(), archives.clone()));
-                archives
-            }
-            Err(_) => fallback,
         }
+        fallback
     }
 
     fn merged_catalog_items(
@@ -688,7 +691,10 @@ fn load_stats_disk_cache() -> (Vec<Value>, StatsCacheMeta) {
     let items = std::fs::read_to_string(&data_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("archives").and_then(|a| a.as_array()).cloned())
+        .and_then(|v| {
+            crate::pledge::rehydrate_compact_catalog_value(&v)
+                .or_else(|| v.get("archives").and_then(|a| a.as_array()).cloned())
+        })
         .unwrap_or_default();
     (items, meta)
 }
@@ -745,10 +751,8 @@ fn fetch_stats_conditional(url: &str, etag: Option<&str>) -> Result<StatsFetchRe
         .map_err(|e| format!("read {url}: {e}"))?;
     let val: Value = serde_json::from_str(&raw_body)
         .map_err(|e| format!("json {url}: {e}"))?;
-    let archives = val
-        .get("archives")
-        .and_then(|a| a.as_array())
-        .cloned()
+    let archives = crate::pledge::rehydrate_compact_catalog_value(&val)
+        .or_else(|| val.get("archives").and_then(|a| a.as_array()).cloned())
         .unwrap_or_default();
     Ok(StatsFetchResult::Updated {
         raw_body,
