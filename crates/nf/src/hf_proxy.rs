@@ -55,6 +55,10 @@ pub struct HfProxyOptions {
     pub upstream_base: String,
     /// Relay catalog cache TTL in ms (default 30000)
     pub cache_ttl_ms: u64,
+    /// Serve the embedded local web UI at `/` and `/ui` plus `/api/local/*` (default false)
+    pub ui_enabled: bool,
+    /// Automatically open the user's browser to `/ui` on startup (default false)
+    pub open_browser: bool,
     pub engine_options: EngineOptions,
 }
 
@@ -72,6 +76,8 @@ impl Default for HfProxyOptions {
             upstream_fallback: true,
             upstream_base: DEFAULT_UPSTREAM.to_string(),
             cache_ttl_ms: 30_000,
+            ui_enabled: false,
+            open_browser: false,
             engine_options: EngineOptions {
                 dht: true,
                 ..Default::default()
@@ -583,14 +589,20 @@ struct InFlightSlot {
 
 struct ProxyState {
     opts: HfProxyOptions,
+    relays: Arc<Mutex<Vec<String>>>,
     cache_dir: PathBuf,
     upstream_base: String,
     loader: EventLoader,
     catalog: Mutex<CachedCatalog>,
     in_flight: Mutex<HashMap<String, Arc<(Mutex<InFlightSlot>, Condvar)>>>,
+    ui: Option<Arc<crate::ui::UiState>>,
 }
 
 impl ProxyState {
+    fn get_events_cached_only(&self) -> Vec<ParsedModelEvent> {
+        self.catalog.lock().unwrap().events.clone()
+    }
+
     fn get_events(&self) -> Result<Vec<ParsedModelEvent>, String> {
         {
             let guard = self.catalog.lock().unwrap();
@@ -837,6 +849,15 @@ impl Drop for HfProxyHandle {
 
 /// Start the local `HF_ENDPOINT` proxy on a background accept thread and return its handle.
 pub fn start_hf_proxy_server(opts: HfProxyOptions, loader: EventLoader) -> Res<HfProxyHandle> {
+    let shared_relays = Arc::new(Mutex::new(opts.relays.clone()));
+    start_hf_proxy_server_with_relays(opts, loader, shared_relays)
+}
+
+fn start_hf_proxy_server_with_relays(
+    opts: HfProxyOptions,
+    loader: EventLoader,
+    shared_relays: Arc<Mutex<Vec<String>>>,
+) -> Res<HfProxyHandle> {
     let cache_dir = opts
         .cache_dir
         .clone()
@@ -852,9 +873,21 @@ pub fn start_hf_proxy_server(opts: HfProxyOptions, loader: EventLoader) -> Res<H
         .map_err(|e| format!("hf-proxy local_addr: {e}"))?
         .port();
     let url = format!("http://{}:{actual_port}", opts.host);
+    let ui = if opts.ui_enabled {
+        let u = Arc::new(crate::ui::UiState::new_with_shared_relays(
+            url.clone(),
+            Arc::clone(&shared_relays),
+            None,
+        ));
+        crate::ui::resume_persisted_services(&u);
+        Some(u)
+    } else {
+        None
+    };
 
     let state = Arc::new(ProxyState {
         opts: opts.clone(),
+        relays: shared_relays,
         cache_dir: cache_dir.clone(),
         upstream_base,
         loader,
@@ -863,6 +896,7 @@ pub fn start_hf_proxy_server(opts: HfProxyOptions, loader: EventLoader) -> Res<H
             fetched_at: None,
         }),
         in_flight: Mutex::new(HashMap::new()),
+        ui,
     });
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -908,29 +942,39 @@ pub fn run_hf_proxy_server(
     // Snapshot relay events loader for PoolTransport (or via injected transport when called in tests)
     // Note: since RelayTransport is not Send+Sync+'static, CLI uses PoolTransport inside the loader.
     let _ = transport;
-    let relays = opts.relays.clone();
+    let shared_relays = Arc::new(Mutex::new(opts.relays.clone()));
+    let loader_relays = Arc::clone(&shared_relays);
     let loader: EventLoader = Arc::new(move || {
+        let relays = loader_relays.lock().unwrap().clone();
         if relays.is_empty() {
             return Ok(Vec::new());
         }
         query_model_events(&crate::relay::PoolTransport, &relays, json!({"limit": 3000}), 8_000)
     });
 
-    let handle = start_hf_proxy_server(opts.clone(), loader)?;
-    write_json_pretty(
-        out,
-        &json!({
-            "ok": true,
-            "service": "hf-proxy",
-            "endpoint": handle.url,
-            "cacheDir": handle.cache_dir.to_string_lossy(),
-            "p2p": opts.p2p,
-            "upstreamFallback": opts.upstream_fallback,
-            "relays": opts.relays,
-            "usage": format!("export HF_ENDPOINT={}", handle.url),
-        }),
+    let handle = start_hf_proxy_server_with_relays(opts.clone(), loader, shared_relays)?;
+    let ui_url = format!("{}/ui", handle.url);
+    let mut banner = serde_json::Map::new();
+    banner.insert("ok".into(), json!(true));
+    banner.insert(
+        "service".into(),
+        json!(if opts.ui_enabled { "nf-ui" } else { "hf-proxy" }),
     );
+    banner.insert("endpoint".into(), json!(handle.url));
+    if opts.ui_enabled {
+        banner.insert("uiUrl".into(), json!(ui_url));
+    }
+    banner.insert("cacheDir".into(), json!(handle.cache_dir.to_string_lossy()));
+    banner.insert("p2p".into(), json!(opts.p2p));
+    banner.insert("upstreamFallback".into(), json!(opts.upstream_fallback));
+    banner.insert("relays".into(), json!(opts.relays));
+    banner.insert("usage".into(), json!(format!("export HF_ENDPOINT={}", handle.url)));
+    write_json_pretty(out, &Value::Object(banner));
     let _ = out.flush();
+
+    if opts.ui_enabled && opts.open_browser {
+        crate::ui::open_browser(&ui_url);
+    }
 
     // Block forever serving requests until process receives SIGINT/SIGTERM
     loop {
@@ -1136,13 +1180,35 @@ fn handle_http_connection(mut stream: TcpStream, state: &ProxyState) -> std::io:
             head_only,
         );
     }
-    if method != "GET" && method != "HEAD" {
+    let allow_post = state.ui.is_some();
+    if method != "GET" && method != "HEAD" && !(allow_post && method == "POST") {
         return write_json_response(
             &mut stream,
             405,
             &json!({"error": "Method not allowed (read-only HF_ENDPOINT proxy)"}),
             false,
         );
+    }
+
+    let mut body: Vec<u8> = Vec::new();
+    if method == "POST" {
+        const MAX_UI_BODY: usize = 256 * 1024;
+        let content_len = headers
+            .get("content-length")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if content_len > MAX_UI_BODY {
+            return write_json_response(
+                &mut stream,
+                400,
+                &json!({"error": "Request body exceeds 256 KiB limit"}),
+                false,
+            );
+        }
+        if content_len > 0 {
+            body.resize(content_len, 0);
+            reader.read_exact(&mut body)?;
+        }
     }
 
     let (pathname, query) = match raw_url.split_once('?') {
@@ -1160,6 +1226,36 @@ fn handle_http_connection(mut stream: TcpStream, state: &ProxyState) -> std::io:
         );
     }
 
+    if let Some(ui) = &state.ui {
+        if pathname == "/api/local/catalog" && query.split('&').any(|kv| kv == "refresh=1") {
+            state.catalog.lock().unwrap().fetched_at = None;
+        }
+        if crate::ui::try_handle_ui_request(
+            &mut stream,
+            &method,
+            pathname,
+            query,
+            &headers,
+            &body,
+            ui,
+            &|| state.get_events(),
+            &|| state.get_events_cached_only(),
+        )? {
+            if method == "POST" && pathname == "/api/local/relays" {
+                state.catalog.lock().unwrap().fetched_at = None;
+            }
+            return Ok(());
+        }
+    }
+    if method == "POST" {
+        return write_json_response(
+            &mut stream,
+            405,
+            &json!({"error": "Method not allowed"}),
+            false,
+        );
+    }
+
     let Some(route) = parse_hf_proxy_path(pathname) else {
         return proxy_upstream(&mut stream, &method, &raw_url, &headers, state);
     };
@@ -1167,13 +1263,14 @@ fn handle_http_connection(mut stream: TcpStream, state: &ProxyState) -> std::io:
     match route {
         ParsedRoute::Health => {
             let evs = state.get_events().unwrap_or_default();
+            let relays = state.relays.lock().unwrap().clone();
             write_json_response(
                 &mut stream,
                 200,
                 &json!({
                     "ok": true,
                     "service": "nostrface-hf-proxy",
-                    "relays": state.opts.relays,
+                    "relays": relays,
                     "cacheDir": state.cache_dir.to_string_lossy(),
                     "p2p": state.opts.p2p,
                     "upstreamFallback": state.opts.upstream_fallback,

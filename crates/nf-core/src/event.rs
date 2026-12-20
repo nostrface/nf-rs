@@ -6,6 +6,28 @@ use serde::{Deserialize, Serialize};
 
 use k256::schnorr::{SigningKey, VerifyingKey};
 
+/// True when `secret_key` is a valid non-zero secp256k1 scalar (`1 <= k < n`).
+pub fn is_valid_secret_key(secret_key: &[u8; 32]) -> bool {
+    SigningKey::from_bytes(secret_key.as_slice()).is_ok()
+}
+
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
+pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    getrandom::fill(buf).map_err(|e| format!("OS CSPRNG error: {e}"))
+}
+
+/// Generate a fresh, valid 32-byte secp256k1 secret key from the OS CSPRNG.
+pub fn generate_secret_key() -> Result<[u8; 32], String> {
+    for _ in 0..16 {
+        let mut bytes = [0u8; 32];
+        fill_random_bytes(&mut bytes)?;
+        if is_valid_secret_key(&bytes) {
+            return Ok(bytes);
+        }
+    }
+    Err("Failed to sample valid secp256k1 secret key".into())
+}
+
 /// 32-byte hex pubkey for a secret scalar (BIP-340 x-only).
 pub fn pubkey_from_secret(secret_key: &[u8; 32]) -> String {
     let sk = SigningKey::from_bytes(secret_key.as_slice()).expect("secret key is a valid scalar");

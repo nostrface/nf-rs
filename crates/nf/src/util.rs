@@ -10,7 +10,11 @@ use serde_json::Value;
 use crate::args::{flag, flag_all, has_flag, ParsedArgs};
 use crate::cli::Res;
 
-pub const DEFAULT_CLI_RELAYS: &[&str] = &["wss://relay.nostrface.co", "wss://relay2.nostrface.co"];
+pub const DEFAULT_CLI_RELAYS: &[&str] = &[
+    "wss://relay.nostrface.co",
+    "wss://relay2.nostrface.co",
+    "wss://relay3.nostrface.co",
+];
 
 #[derive(Debug, Default, Clone)]
 pub struct EngineOptions {

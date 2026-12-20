@@ -18,6 +18,7 @@ pub mod seed;
 pub mod seed_hf_cache;
 pub mod social;
 pub mod torznab;
+pub mod ui;
 pub mod update;
 pub mod usage;
 pub mod util;

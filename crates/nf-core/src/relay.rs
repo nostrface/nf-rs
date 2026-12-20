@@ -103,14 +103,16 @@ fn connect_with_timeout(
     timeout: Duration,
 ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
     let (host, port) = parse_ws_host_port(url)?;
-    let addrs: Vec<_> = (host.as_str(), port)
+    let mut addrs: Vec<_> = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("dns {host}:{port}: {e}"))?
         .collect();
     if addrs.is_empty() {
         return Err(format!("dns {host}:{port}: no addresses"));
     }
-    let per_addr = (timeout / (addrs.len().min(3) as u32)).max(Duration::from_millis(800));
+    addrs.sort_by_key(|a| a.is_ipv6());
+    let per_addr = (timeout / (addrs.len().min(3) as u32))
+        .clamp(Duration::from_millis(800), Duration::from_millis(2500));
     let mut last_err = String::from("connect failed");
     let mut tcp = None;
     for addr in addrs {
@@ -167,7 +169,7 @@ impl RelayPool {
             return Err("no relays configured".to_string());
         }
 
-        let connect_timeout = Duration::from_millis(self.timeout_ms.min(5000).max(1000));
+        let connect_timeout = Duration::from_millis(self.timeout_ms.clamp(1500, 10_000));
         let total = self.relay_urls.len();
         let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
 
@@ -235,11 +237,11 @@ impl RelayPool {
         }
         drop(done_tx);
 
-        let hard_deadline = Instant::now() + connect_timeout;
+        let hard_deadline = Instant::now() + connect_timeout + Duration::from_millis(500);
         let mut grace_deadline: Option<Instant> = None;
         let mut connected = 0usize;
         let mut finished = 0usize;
-        let mut last_err = String::from("no relays configured");
+        let mut last_err: Option<String> = None;
 
         while finished < total {
             let target = match grace_deadline {
@@ -259,7 +261,7 @@ impl RelayPool {
                     }
                 }
                 Ok(Err(e)) => {
-                    last_err = e;
+                    last_err = Some(e);
                     finished += 1;
                 }
                 Err(_) => break,
@@ -267,7 +269,13 @@ impl RelayPool {
         }
 
         if connected == 0 {
-            return Err(last_err);
+            return Err(last_err.unwrap_or_else(|| {
+                format!(
+                    "timed out connecting to {} relay(s) ({})",
+                    total,
+                    self.relay_urls.join(", ")
+                )
+            }));
         }
         Ok(())
     }

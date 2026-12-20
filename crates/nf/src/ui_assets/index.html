@@ -1,0 +1,2333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta id="meta-color-scheme" name="color-scheme" content="dark light" />
+  <title>NostrFace — Local Open-Weight Hub</title>
+  <link
+    rel="icon"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='1.5' y='1.5' width='21' height='21' rx='4' fill='%2339ff88'/%3E%3Crect x='4' y='4' width='16' height='16' rx='2' fill='%2307090b'/%3E%3Crect x='7' y='8.5' width='3' height='3' rx='0.5' fill='%2339ff88'/%3E%3Crect x='14' y='8.5' width='3' height='3' rx='0.5' fill='%2339ff88'/%3E%3Crect x='8.5' y='15' width='7' height='1.8' rx='0.4' fill='%2339ff88'/%3E%3C/svg%3E"
+  />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("nf-ui-theme");
+        var theme = (saved === "light" || saved === "dark")
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.setAttribute("data-theme", theme);
+        var meta = document.getElementById("meta-color-scheme");
+        if (meta) meta.setAttribute("content", theme);
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --ow-bg: #07090b;
+      --ow-panel: #0d1114;
+      --ow-panel-elevated: #141b1f;
+      --ow-panel-subtle: #0a0e11;
+      --ow-edge: #1c2a24;
+      --ow-edge-strong: #2c4338;
+      --ow-primary: #39ff88;
+      --ow-primary-hover: #63ffa0;
+      --ow-on-primary: #04190c;
+      --ow-primary-tint: rgba(57, 255, 136, 0.1);
+      --ow-ok: #39ff88;
+      --ow-ok-tint: rgba(57, 255, 136, 0.12);
+      --ow-warn: #ffb000;
+      --ow-warn-tint: rgba(255, 176, 0, 0.13);
+      --ow-danger: #ff5566;
+      --ow-danger-tint: rgba(255, 85, 102, 0.14);
+      --ow-info: #4dd8ff;
+      --ow-info-tint: rgba(77, 216, 255, 0.12);
+      --ow-ink: #e6ede8;
+      --ow-ink-dim: #9db1a4;
+      --ow-ink-faint: #758c7e;
+      --ow-grid: rgba(57, 255, 136, 0.032);
+      --ow-glow: 0 0 12px rgba(57, 255, 136, 0.22);
+      --ow-ok-glow: 0 0 6px rgba(57, 255, 136, 0.35);
+      --ow-info-glow: 0 0 6px rgba(77, 216, 255, 0.35);
+      --ow-topbar-bg: rgba(13, 17, 20, 0.92);
+      --ow-sidebar-bg: rgba(13, 17, 20, 0.72);
+      --ow-drawer-bg: rgba(13, 17, 20, 0.98);
+      --ow-overlay-bg: rgba(5, 8, 10, 0.75);
+      --ow-banner-bg: linear-gradient(90deg, rgba(57,255,136,0.11), rgba(57,255,136,0.03) 65%, var(--ow-panel));
+      --ow-spark-grid: rgba(57, 255, 136, 0.06);
+      --ow-shadow: 0 20px 50px rgba(0, 0, 0, 0.8);
+      --font-sans: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Inter", ui-sans-serif, system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+      accent-color: var(--ow-primary);
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --ow-bg: #f6f7f4;
+      --ow-panel: #ffffff;
+      --ow-panel-elevated: #eff2ed;
+      --ow-panel-subtle: #f9faf8;
+      --ow-edge: #d5ddd6;
+      --ow-edge-strong: #aebfb2;
+      --ow-primary: #087a3e;
+      --ow-primary-hover: #066131;
+      --ow-on-primary: #ffffff;
+      --ow-primary-tint: #e5f5ec;
+      --ow-ok: #087a3e;
+      --ow-ok-tint: #e5f5ec;
+      --ow-warn: #9a5b00;
+      --ow-warn-tint: #fdf2dc;
+      --ow-danger: #c81e33;
+      --ow-danger-tint: #fdebed;
+      --ow-info: #096d90;
+      --ow-info-tint: #e4f3f8;
+      --ow-ink: #0d1512;
+      --ow-ink-dim: #44554d;
+      --ow-ink-faint: #5c6e65;
+      --ow-grid: rgba(13, 21, 18, 0.028);
+      --ow-glow: none;
+      --ow-ok-glow: none;
+      --ow-info-glow: none;
+      --ow-topbar-bg: rgba(255, 255, 255, 0.92);
+      --ow-sidebar-bg: rgba(249, 250, 248, 0.85);
+      --ow-drawer-bg: rgba(255, 255, 255, 0.98);
+      --ow-overlay-bg: rgba(13, 21, 18, 0.42);
+      --ow-banner-bg: linear-gradient(90deg, rgba(8,122,62,0.10), rgba(8,122,62,0.02) 65%, var(--ow-panel));
+      --ow-spark-grid: rgba(8, 122, 62, 0.08);
+      --ow-shadow: 0 16px 40px rgba(13, 21, 18, 0.14);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      background-color: var(--ow-bg);
+      background-image:
+        linear-gradient(to right, var(--ow-grid) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--ow-grid) 1px, transparent 1px);
+      background-size: 24px 24px;
+      color: var(--ow-ink);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input, select { font-family: inherit; color: inherit; }
+    button { cursor: pointer; border: none; background: none; }
+    .mono { font-family: var(--font-mono); }
+
+    /* NostrFace logo: drop-down "deal with it" pixel shades + smirk on hover/focus */
+    .nf-logo .nf-shades {
+      transform: translateY(-12px);
+      opacity: 0;
+      transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;
+    }
+    .nf-logo .nf-eyes { opacity: 1; transition: opacity 140ms ease; }
+    .nf-logo .nf-smirk { opacity: 0; transition: opacity 120ms ease 140ms; }
+    .nf-brand:hover .nf-logo .nf-shades,
+    .nf-brand:focus-visible .nf-logo .nf-shades { transform: translateY(0); opacity: 1; }
+    .nf-brand:hover .nf-logo .nf-eyes,
+    .nf-brand:focus-visible .nf-logo .nf-eyes { opacity: 0; }
+    .nf-brand:hover .nf-logo .nf-smirk,
+    .nf-brand:focus-visible .nf-logo .nf-smirk { opacity: 1; }
+
+    /* Retro-terminal micro-interactions matching nostrface.co */
+    @keyframes ow-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+    .ow-pulse { animation: ow-pulse 1.5s ease-in-out infinite; }
+
+    @keyframes ow-pixel-sweep {
+      from { transform: translateX(-140%); }
+      to { transform: translateX(460%); }
+    }
+    .ow-btn-primary {
+      position: relative;
+      overflow: hidden;
+      background: var(--ow-primary);
+      color: var(--ow-on-primary);
+      border: 1px solid var(--ow-primary);
+      box-shadow: var(--ow-glow);
+      transition: background-color 140ms ease, border-color 140ms ease, transform 80ms steps(2);
+    }
+    .ow-btn-primary:hover { background: var(--ow-primary-hover); }
+    .ow-btn-primary::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      width: 44px;
+      pointer-events: none;
+      background: repeating-linear-gradient(
+        90deg,
+        rgba(255, 255, 255, 0.36) 0 6px,
+        rgba(255, 255, 255, 0.15) 6px 8px,
+        transparent 8px 11px
+      );
+      transform: translateX(-140%);
+      opacity: 0;
+    }
+    .ow-btn-primary:not(:disabled):hover::after,
+    .ow-btn-primary:not(:disabled):focus-visible::after {
+      opacity: 1;
+      animation: ow-pixel-sweep 380ms steps(9) 1 forwards;
+    }
+    .ow-btn-primary:not(:disabled):active { transform: translateY(1px); }
+
+    .ow-btn-secondary {
+      position: relative;
+      overflow: hidden;
+      isolation: isolate;
+      background: var(--ow-panel-elevated);
+      border: 1px solid var(--ow-edge-strong);
+      color: var(--ow-ink);
+      transition: color 140ms ease, border-color 140ms ease, transform 80ms steps(2);
+    }
+    .ow-btn-secondary::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      background-color: var(--ow-primary-tint);
+      background-image: radial-gradient(var(--ow-primary) 0.9px, transparent 0.9px);
+      background-size: 4px 4px;
+      transform-origin: left center;
+      transform: scaleX(0);
+      opacity: 0.72;
+      transition: transform 240ms steps(8);
+    }
+    .ow-btn-secondary:not(:disabled):hover,
+    .ow-btn-secondary:not(:disabled):focus-visible { border-color: var(--ow-primary); }
+    .ow-btn-secondary:not(:disabled):hover::before,
+    .ow-btn-secondary:not(:disabled):focus-visible::before { transform: scaleX(1); }
+    .ow-btn-secondary:not(:disabled):active { transform: translateY(1px); }
+
+    /* Retro pixelated progress & health bars */
+    .ow-pixel-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      height: 12px;
+    }
+    .ow-pixel-bar.wide {
+      display: flex;
+      width: 100%;
+      height: 10px;
+      margin-top: 8px;
+    }
+    .ow-bar-block {
+      width: 6px;
+      height: 100%;
+      border-radius: 1px;
+      transform-origin: center bottom;
+    }
+    .ow-pixel-bar.wide .ow-bar-block {
+      flex: 1;
+      width: auto;
+    }
+    .ow-bar-filled-ok { background: var(--ow-ok); box-shadow: var(--ow-ok-glow); }
+    .ow-bar-filled-warn { background: var(--ow-warn); }
+    .ow-bar-filled-danger { background: var(--ow-danger); }
+    .ow-bar-filled-info { background: var(--ow-info); box-shadow: var(--ow-info-glow); }
+    .ow-pixel-dither {
+      color: var(--ow-ink-faint);
+      background-image: radial-gradient(currentColor 0.85px, transparent 0.85px);
+      background-size: 3px 3px;
+      opacity: 0.45;
+      border: 1px solid rgba(117, 140, 126, 0.2);
+    }
+    @keyframes ow-bar-wave {
+      0%, 100% { transform: scaleY(1); filter: brightness(1); }
+      50% { transform: scaleY(1.28); filter: brightness(1.45); }
+    }
+    .ow-bar-host:hover .ow-bar-block,
+    .ow-pixel-bar:hover .ow-bar-block {
+      animation: ow-bar-wave 360ms steps(2) calc(var(--ow-i, 0) * 32ms) 1;
+    }
+    @keyframes ow-pixel-march {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+    .ow-bar-active { animation: ow-pixel-march 900ms steps(2) calc(var(--ow-i, 0) * 60ms) infinite; }
+
+    /* Tactile CopyCommand flash */
+    .ow-copy-box {
+      position: relative;
+      overflow: hidden;
+      transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+    @keyframes ow-copy-flash {
+      0% { background-color: var(--ow-primary-tint); }
+      100% { background-color: var(--ow-panel-subtle); }
+    }
+    .ow-copied-flash {
+      border-color: var(--ow-primary) !important;
+      animation: ow-copy-flash 380ms steps(3) 1;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .nf-logo .nf-shades, .nf-logo .nf-eyes, .nf-logo .nf-smirk { transition-duration: 0ms; transition-delay: 0ms; }
+      .ow-pulse, .ow-btn-primary::after, .ow-btn-secondary::before, .ow-bar-block, .ow-copied-flash { animation: none !important; transition: none !important; }
+    }
+
+    /* Layout */
+    .app-shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .topbar {
+      height: 56px;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--ow-edge);
+      background: var(--ow-topbar-bg);
+      backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+    .nf-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--ow-primary);
+      text-decoration: none;
+      padding: 4px 6px;
+      border-radius: 6px;
+    }
+    .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -0.02em; color: var(--ow-ink); }
+    .badge-ver {
+      font-family: var(--font-mono); font-size: 10px; color: var(--ow-primary);
+      background: var(--ow-primary-tint); border: 1px solid var(--ow-edge-strong);
+      padding: 2px 6px; border-radius: 4px;
+    }
+    .topbar-right { display: flex; align-items: center; gap: 10px; position: relative; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+    .dot-green { background: var(--ow-primary); box-shadow: var(--ow-ok-glow); }
+    .dot-gray { background: var(--ow-ink-faint); }
+
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 228px minmax(0, 1fr);
+      min-height: calc(100vh - 56px);
+    }
+    @media (max-width: 760px) {
+      .workspace { grid-template-columns: 1fr; }
+      .sidebar { position: static !important; height: auto !important; border-right: none !important; border-bottom: 1px solid var(--ow-edge); flex-direction: row !important; align-items: center; }
+      .nav-list { flex-direction: row !important; }
+      .sidebar-footer { display: none !important; }
+    }
+    .sidebar {
+      position: sticky;
+      top: 56px;
+      height: calc(100vh - 56px);
+      border-right: 1px solid var(--ow-edge);
+      background: var(--ow-sidebar-bg);
+      padding: 14px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .nav-list { display: flex; flex-direction: column; gap: 4px; }
+    .nav-item {
+      position: relative;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 9px 11px; border-radius: 4px;
+      font-size: 13px; font-weight: 500; color: var(--ow-ink-dim);
+      border: 1px solid transparent;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+      text-align: left;
+    }
+    .nav-item:hover { background: var(--ow-panel-elevated); color: var(--ow-ink); }
+    .nav-item.active {
+      background: var(--ow-primary-tint);
+      border-color: var(--ow-edge-strong);
+      color: var(--ow-ink);
+    }
+    .nav-item.active::before {
+      content: "";
+      position: absolute;
+      left: 0; top: 5px; bottom: 5px; width: 2px;
+      background: var(--ow-primary);
+    }
+    .nav-left { display: flex; align-items: center; gap: 9px; }
+    .nav-item.active svg { color: var(--ow-primary); }
+    .nav-count {
+      font-family: var(--font-mono); font-size: 10px;
+      padding: 2px 6px; border-radius: 3px;
+      background: var(--ow-panel-subtle); border: 1px solid var(--ow-edge); color: var(--ow-ink-dim);
+    }
+    .status-box {
+      padding: 11px; border-radius: 4px;
+      background: var(--ow-panel-subtle);
+      border: 1px solid var(--ow-edge);
+      display: flex; flex-direction: column; gap: 8px;
+      font-size: 11px;
+    }
+    .status-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .status-sep { border-top: 1px solid var(--ow-edge); padding-top: 7px; }
+
+    /* Visualized Seed Telemetry Dashboard */
+    .seed-viz-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    @media (max-width: 900px) {
+      .seed-viz-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .kpi-tile {
+      border-radius: 4px;
+      background: var(--ow-panel);
+      border: 1px solid var(--ow-edge);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      transition: border-color 0.14s, background 0.14s;
+    }
+    .kpi-tile:hover { border-color: var(--ow-edge-strong); background: var(--ow-panel-elevated); }
+    .kpi-label { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ow-ink-faint); }
+    .kpi-value { font-family: var(--font-mono); font-size: 17px; font-weight: 700; color: var(--ow-ink); letter-spacing: -0.02em; }
+    .kpi-sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--ow-ink-dim); }
+
+    .viz-panels {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    @media (max-width: 860px) {
+      .viz-panels { grid-template-columns: 1fr; }
+    }
+    .viz-card {
+      border-radius: 4px;
+      background: var(--ow-panel);
+      border: 1px solid var(--ow-edge);
+      padding: 13px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .viz-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .viz-title { font-size: 12.5px; font-weight: 600; color: var(--ow-ink); }
+    .viz-meta { font-family: var(--font-mono); font-size: 10.5px; color: var(--ow-ink-dim); }
+
+    .spark-chart {
+      height: 76px;
+      padding: 8px 6px 4px;
+      border-radius: 3px;
+      background:
+        repeating-linear-gradient(to bottom, var(--ow-spark-grid) 0 1px, transparent 1px 18px),
+        var(--ow-panel-subtle);
+      border: 1px solid var(--ow-edge);
+      display: grid;
+      grid-template-columns: repeat(24, minmax(0, 1fr));
+      align-items: end;
+      gap: 3px;
+    }
+    .spark-col {
+      position: relative;
+      height: 100%;
+      display: flex;
+      align-items: flex-end;
+    }
+    .spark-bar {
+      width: 100%;
+      min-height: 4px;
+      border-radius: 1px;
+      background: var(--ow-primary);
+      box-shadow: var(--ow-ok-glow);
+      transition: height 220ms steps(6), filter 120ms;
+      transform-origin: bottom center;
+    }
+    .spark-bar.idle {
+      background: var(--ow-edge-strong);
+      box-shadow: none;
+      opacity: 0.65;
+    }
+    .spark-col:hover .spark-bar { filter: brightness(1.35); }
+
+    .health-stack-bar {
+      display: flex;
+      height: 14px;
+      gap: 2px;
+      width: 100%;
+    }
+    .health-seg {
+      height: 100%;
+      border-radius: 1px;
+      transition: width 260ms steps(8);
+    }
+    .health-legend {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .legend-item {
+      padding: 7px 8px;
+      border-radius: 3px;
+      background: var(--ow-panel-subtle);
+      border: 1px solid var(--ow-edge);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .legend-label { font-family: var(--font-mono); font-size: 10px; color: var(--ow-ink-dim); display: flex; align-items: center; gap: 5px; }
+    .legend-num { font-family: var(--font-mono); font-size: 14px; font-weight: 700; }
+    .mini-eq { display: grid; grid-template-columns: repeat(12, 1fr); gap: 2px; height: 14px; align-items: end; padding-top: 4px; }
+    .mini-eq span { display: block; border-radius: 1px; background: var(--ow-edge-strong); }
+    .mini-eq span.on { background: var(--ow-primary); box-shadow: var(--ow-ok-glow); }
+
+    .main { padding: 22px 24px; overflow-y: auto; }
+    .section-head {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      flex-wrap: wrap; gap: 12px; margin-bottom: 16px;
+    }
+    .section-title { font-size: 16px; font-weight: 700; letter-spacing: -0.015em; }
+    .section-sub { font-size: 12px; color: var(--ow-ink-dim); margin-top: 2px; }
+
+    .banner {
+      border-radius: 4px;
+      background: var(--ow-banner-bg);
+      border: 1px solid var(--ow-edge-strong);
+      padding: 15px 16px;
+      margin-bottom: 20px;
+    }
+    .banner-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+    .banner-info { display: flex; align-items: flex-start; gap: 12px; min-width: 0; flex: 1; }
+    .banner-icon {
+      width: 34px; height: 34px; border-radius: 4px; flex-shrink: 0;
+      background: var(--ow-primary-tint); border: 1px solid var(--ow-edge-strong);
+      display: flex; align-items: center; justify-content: center; color: var(--ow-primary);
+    }
+    .banner-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    .card {
+      border-radius: 4px;
+      background: var(--ow-panel);
+      border: 1px solid var(--ow-edge);
+      padding: 14px 16px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .card:hover { background: var(--ow-panel-elevated); border-color: var(--ow-edge-strong); }
+    .card-list { display: flex; flex-direction: column; gap: 10px; }
+    .card-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+    .card-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 6px; }
+    .card-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .card-title { font-weight: 600; font-size: 13.5px; color: var(--ow-ink); text-align: left; }
+    .card-title:hover { color: var(--ow-primary); }
+    .card-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--ow-ink-dim); }
+    .card-actions { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+
+    .tag {
+      font-family: var(--font-mono); font-size: 10px; padding: 2px 6px; border-radius: 3px;
+      background: var(--ow-panel-subtle); border: 1px solid var(--ow-edge-strong); color: var(--ow-ink-dim);
+    }
+    .tag-info { background: var(--ow-info-tint); border-color: rgba(77,216,255,0.32); color: var(--ow-info); }
+    .health {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-family: var(--font-mono); font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 3px;
+    }
+    .health-immortal { background: var(--ow-ok-tint); color: var(--ow-ok); border: 1px solid rgba(57,255,136,0.3); }
+    .health-vulnerable { background: var(--ow-warn-tint); color: var(--ow-warn); border: 1px solid rgba(255,176,0,0.3); }
+    .health-endangered { background: var(--ow-danger-tint); color: var(--ow-danger); border: 1px solid rgba(255,85,102,0.32); }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 12px; border-radius: 4px; font-size: 12px; font-weight: 600;
+    }
+    .btn-danger {
+      background: var(--ow-danger-tint);
+      border: 1px solid rgba(255,85,102,0.45);
+      color: var(--ow-danger);
+    }
+    .btn-danger:hover { background: rgba(255,85,102,0.22); }
+    .btn-sm { padding: 5px 10px; font-size: 11.5px; }
+
+    .filter-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .chip {
+      padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: 500;
+      color: var(--ow-ink-dim); border: 1px solid transparent;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+    .chip:hover { background: var(--ow-panel-elevated); color: var(--ow-ink); }
+    .chip.active { background: var(--ow-primary-tint); border-color: var(--ow-edge-strong); color: var(--ow-primary); }
+    .search-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+    .search-input {
+      flex: 1; min-width: 220px; padding: 8px 12px; border-radius: 4px;
+      background: var(--ow-panel-subtle); border: 1px solid var(--ow-edge-strong);
+      font-size: 12.5px; color: var(--ow-ink); outline: none;
+    }
+    .search-input:focus { border-color: var(--ow-primary); box-shadow: var(--ow-glow); }
+
+    .settings-stack { display: flex; flex-direction: column; gap: 16px; }
+    .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--ow-edge); }
+    input[type="range"] { width: 100%; accent-color: var(--ow-primary); cursor: pointer; }
+    .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; border-top: 1px solid var(--ow-edge); }
+    .switch {
+      width: 40px; height: 22px; border-radius: 3px; background: var(--ow-panel-subtle);
+      border: 1px solid var(--ow-edge-strong);
+      position: relative; transition: background 0.15s, border-color 0.15s; flex-shrink: 0;
+    }
+    .switch.on { background: var(--ow-primary-tint); border-color: var(--ow-primary); }
+    .switch::after {
+      content: ""; position: absolute; top: 3px; left: 3px;
+      width: 14px; height: 14px; border-radius: 2px; background: var(--ow-ink-faint);
+      transition: transform 140ms steps(4), background 140ms;
+    }
+    .switch.on::after { transform: translateX(18px); background: var(--ow-primary); box-shadow: var(--ow-ok-glow); }
+
+    .code-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 12px; border-radius: 4px; background: var(--ow-panel-subtle);
+      border: 1px solid var(--ow-edge-strong); margin-top: 12px;
+    }
+    .code-bar code { font-family: var(--font-mono); font-size: 12px; color: var(--ow-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .overlay {
+      position: fixed; inset: 0; background: var(--ow-overlay-bg); backdrop-filter: blur(4px);
+      z-index: 60; display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal {
+      width: 100%; max-width: 480px; border-radius: 4px;
+      background: var(--ow-panel); border: 1px solid var(--ow-edge-strong);
+      box-shadow: var(--ow-shadow); overflow: hidden;
+    }
+    .modal-head { padding: 14px 16px; border-bottom: 1px solid var(--ow-edge); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .modal-body { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .slice-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(66px, 1fr)); gap: 7px; max-height: 220px; overflow-y: auto; }
+    .slice-btn {
+      padding: 8px 6px; border-radius: 4px; border: 1px solid var(--ow-edge-strong);
+      background: var(--ow-panel-subtle); text-align: center; transition: all 0.12s;
+    }
+    .slice-btn:hover { border-color: var(--ow-primary); }
+    .slice-btn.selected { border-color: var(--ow-primary); background: var(--ow-primary-tint); color: var(--ow-primary); box-shadow: var(--ow-glow); }
+
+    .drawer {
+      position: fixed; top: 0; right: 0; bottom: 0; width: 100%; max-width: 400px;
+      background: var(--ow-drawer-bg); backdrop-filter: blur(16px);
+      border-left: 1px solid var(--ow-edge-strong); z-index: 55;
+      display: flex; flex-direction: column; box-shadow: var(--ow-shadow);
+    }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+    .kv-box { padding: 11px 12px; border-radius: 4px; background: var(--ow-panel-subtle); border: 1px solid var(--ow-edge); }
+    .kv-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ow-ink-faint); margin-bottom: 4px; font-family: var(--font-mono); }
+    .kv-val { font-family: var(--font-mono); font-size: 11.5px; color: var(--ow-ink); word-break: break-all; }
+
+    .popover {
+      position: absolute; right: 0; top: 46px; width: 300px;
+      border-radius: 4px; background: var(--ow-drawer-bg); backdrop-filter: blur(18px);
+      border: 1px solid var(--ow-edge-strong); box-shadow: var(--ow-shadow);
+      z-index: 50; overflow: hidden;
+    }
+    .hidden { display: none !important; }
+
+    .toast-wrap { position: fixed; bottom: 18px; right: 18px; z-index: 80; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+    .toast {
+      pointer-events: auto; padding: 9px 14px; border-radius: 4px;
+      background: var(--ow-panel-elevated); border: 1px solid var(--ow-primary);
+      color: var(--ow-primary); font-family: var(--font-mono); font-size: 11.5px; font-weight: 500;
+      box-shadow: var(--ow-glow), var(--ow-shadow);
+    }
+    .empty-state {
+      text-align: center; padding: 36px 16px; border-radius: 4px;
+      background: var(--ow-panel); border: 1px dashed var(--ow-edge-strong); color: var(--ow-ink-dim);
+    }
+    details summary { cursor: pointer; font-weight: 600; color: var(--ow-ink); list-style: none; }
+    select.select-input {
+      background: var(--ow-panel-subtle); border: 1px solid var(--ow-edge-strong);
+      border-radius: 4px; padding: 6px 9px; font-size: 12px; color: var(--ow-ink);
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <button id="brand-home" type="button" class="nf-brand" title="Hover for shades · Click for Library">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" class="nf-logo" aria-hidden="true">
+          <defs>
+            <clipPath id="nf-visor-clip">
+              <rect x="4" y="4" width="16" height="16" rx="2" />
+            </clipPath>
+          </defs>
+          <rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="currentColor" />
+          <rect x="4" y="4" width="16" height="16" rx="2" fill="var(--ow-panel)" />
+          <g clip-path="url(#nf-visor-clip)">
+            <g class="nf-eyes">
+              <rect x="7" y="8.5" width="3" height="3" rx="0.5" fill="currentColor" />
+              <rect x="14" y="8.5" width="3" height="3" rx="0.5" fill="currentColor" />
+            </g>
+            <g class="nf-shades" shape-rendering="crispEdges">
+              <rect x="4.5" y="7.5" width="15" height="2" fill="currentColor" />
+              <rect x="5.5" y="9.5" width="5.5" height="2.2" fill="currentColor" />
+              <rect x="6.7" y="11.7" width="3.1" height="1" fill="currentColor" />
+              <rect x="13" y="9.5" width="5.5" height="2.2" fill="currentColor" />
+              <rect x="14.2" y="11.7" width="3.1" height="1" fill="currentColor" />
+              <rect x="6.7" y="9.5" width="1.2" height="1.1" fill="var(--ow-panel)" />
+              <rect x="7.9" y="10.6" width="1.2" height="1.1" fill="var(--ow-panel)" />
+              <rect x="14.2" y="9.5" width="1.2" height="1.1" fill="var(--ow-panel)" />
+              <rect x="15.4" y="10.6" width="1.2" height="1.1" fill="var(--ow-panel)" />
+            </g>
+            <rect x="8.5" y="15" width="7" height="1.8" rx="0.4" fill="currentColor" />
+            <rect class="nf-smirk" x="15.2" y="13.5" width="1.8" height="1.8" rx="0.3" fill="currentColor" />
+          </g>
+        </svg>
+        <span class="brand-title">NostrFace</span>
+        <span class="badge-ver">local ui</span>
+      </button>
+
+      <div class="topbar-right">
+        <button id="btn-theme" type="button" class="btn ow-btn-secondary btn-sm" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
+          <span id="theme-icon" style="display:inline-flex;align-items:center;"></span>
+          <span id="theme-label" class="mono">Dark</span>
+        </button>
+        <button id="btn-refresh" type="button" class="btn ow-btn-secondary btn-sm">Refresh</button>
+        <button id="btn-tray" type="button" class="btn ow-btn-secondary btn-sm">
+          <span id="top-dot" class="dot dot-green ow-pulse"></span>
+          <span id="top-status" class="mono">Ready</span>
+        </button>
+
+        <div id="tray-popover" class="popover hidden">
+          <div style="padding:12px 14px;border-bottom:1px solid var(--ow-edge);display:flex;justify-content:space-between;align-items:center;">
+            <div>
+              <div style="font-weight:600;font-size:12.5px;">NostrFace Local Daemon</div>
+              <div id="pop-endpoint" class="mono" style="font-size:11px;color:var(--ow-primary);">local</div>
+            </div>
+            <button id="pop-close" type="button" class="btn ow-btn-secondary btn-sm">Close</button>
+          </div>
+          <div style="padding:12px 14px;display:flex;flex-direction:column;gap:8px;font-size:12px;">
+            <div class="status-row"><span style="color:var(--ow-ink-dim);">Indexed Events</span><span id="pop-events" class="mono">0</span></div>
+            <div class="status-row"><span style="color:var(--ow-ink-dim);">Active Jobs</span><span id="pop-jobs" class="mono">0</span></div>
+            <div class="status-row"><span style="color:var(--ow-ink-dim);">GGUF Runtime</span><span id="pop-runner" class="mono" style="color:var(--ow-ink-dim);">Idle</span></div>
+            <button id="pop-copy-hf" type="button" class="btn ow-btn-secondary btn-sm" style="margin-top:4px;">Copy HF_ENDPOINT</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <nav class="nav-list" aria-label="Main navigation">
+          <button class="nav-item active" data-tab="library" type="button">
+            <span class="nav-left">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 12h12"/></svg>
+              <span>Library</span>
+            </span>
+            <span id="nav-lib-count" class="nav-count">0</span>
+          </button>
+          <button class="nav-item" data-tab="discover" type="button">
+            <span class="nav-left">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <span>Discover</span>
+            </span>
+            <span id="nav-disc-count" class="nav-count">0</span>
+          </button>
+          <button class="nav-item" data-tab="relays" type="button">
+            <span class="nav-left">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></svg>
+              <span>Relays</span>
+            </span>
+            <span id="nav-relays-count" class="nav-count">0</span>
+          </button>
+          <button class="nav-item" data-tab="autopilot" type="button">
+            <span class="nav-left">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>Autopilot</span>
+            </span>
+            <span id="nav-auto-dot" class="dot dot-green"></span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="status-box">
+            <div class="status-row">
+              <span style="color:var(--ow-ink-dim);">HF Mirror</span>
+              <span class="mono" style="color:var(--ow-primary);">ON</span>
+            </div>
+            <div class="status-row">
+              <span style="color:var(--ow-ink-dim);">Relays</span>
+              <span id="rail-relays" class="mono">0</span>
+            </div>
+            <div class="status-row">
+              <span style="color:var(--ow-ink-dim);">Seeding</span>
+              <span id="rail-seeding" class="mono" style="color:var(--ow-primary);">0</span>
+            </div>
+            <div class="status-row status-sep">
+              <span style="color:var(--ow-ink-dim);">Disk Used</span>
+              <span id="rail-disk" class="mono">0 B</span>
+            </div>
+            <div id="rail-eq" class="mini-eq" aria-hidden="true"></div>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <section id="view-library">
+          <div class="seed-viz-grid">
+            <div class="kpi-tile ow-bar-host">
+              <div class="kpi-label">Active Swarms</div>
+              <div id="kpi-swarms" class="kpi-value" style="color:var(--ow-primary);">0</div>
+              <div id="kpi-swarms-sub" class="kpi-sub">BT port 51413 · DHT on</div>
+            </div>
+            <div class="kpi-tile ow-bar-host">
+              <div class="kpi-label">Storage Pledged</div>
+              <div id="kpi-disk" class="kpi-value">0 B</div>
+              <div id="kpi-disk-bar"></div>
+              <div id="kpi-disk-sub" class="kpi-sub">of 50 GB budget</div>
+            </div>
+            <div class="kpi-tile ow-bar-host">
+              <div class="kpi-label">Upload Cap</div>
+              <div id="kpi-upload" class="kpi-value">5 MB/s</div>
+              <div id="kpi-upload-sub" class="kpi-sub">Max 40 peer conns</div>
+            </div>
+            <div class="kpi-tile ow-bar-host">
+              <div class="kpi-label">NostrFace Catalog</div>
+              <div id="kpi-catalog" class="kpi-value">Loading…</div>
+              <div id="kpi-catalog-sub" class="kpi-sub">Syncing stats.json + relays…</div>
+            </div>
+          </div>
+
+          <div class="viz-panels">
+            <div class="viz-card ow-bar-host">
+              <div class="viz-head">
+                <span class="viz-title">Live Seed Activity</span>
+                <span id="viz-uptime" class="viz-meta">uptime 0s</span>
+              </div>
+              <div id="seed-spark" class="spark-chart" aria-label="Live seed activity chart"></div>
+              <div class="status-row mono" style="font-size:10.5px;color:var(--ow-ink-faint);">
+                <span id="viz-spark-left">24-tick rolling telemetry</span>
+                <span id="viz-spark-right">0 active · 0 local</span>
+              </div>
+            </div>
+
+            <div class="viz-card ow-bar-host">
+              <div class="viz-head">
+                <span class="viz-title">Network Swarm Health</span>
+                <button id="btn-rescue-endangered" type="button" class="btn ow-btn-secondary btn-sm" style="padding:3px 8px;font-size:10.5px;">Rescue Endangered →</button>
+              </div>
+              <div id="swarm-health-bar" class="health-stack-bar"></div>
+              <div class="health-legend">
+                <div class="legend-item">
+                  <span class="legend-label"><span class="dot" style="background:var(--ow-ok);"></span>Immortal</span>
+                  <span id="leg-immortal" class="legend-num" style="color:var(--ow-ok);">0</span>
+                </div>
+                <div class="legend-item">
+                  <span class="legend-label"><span class="dot" style="background:var(--ow-warn);"></span>Vulnerable</span>
+                  <span id="leg-vulnerable" class="legend-num" style="color:var(--ow-warn);">0</span>
+                </div>
+                <div class="legend-item">
+                  <span class="legend-label"><span class="dot" style="background:var(--ow-danger);"></span>Endangered</span>
+                  <span id="leg-endangered" class="legend-num" style="color:var(--ow-danger);">0</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="cross-seed-banner" class="banner">
+            <div class="banner-top">
+              <div class="banner-info">
+                <div class="banner-icon">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                </div>
+                <div>
+                  <div id="scan-headline" style="font-weight:600;font-size:13.5px;">Scan Ollama, LM Studio &amp; Hugging Face caches</div>
+                  <div id="scan-sub" style="font-size:12px;color:var(--ow-ink-dim);margin-top:2px;">Cross-seed models already on your disk with zero extra storage and strict SHA-256 verification.</div>
+                </div>
+              </div>
+              <div class="banner-actions">
+                <button id="btn-scan-local" type="button" class="btn ow-btn-secondary btn-sm">Scan Disk</button>
+                <button id="btn-start-cross-seed" type="button" class="btn ow-btn-primary btn-sm">Seed Local Models</button>
+              </div>
+            </div>
+            <div id="scan-results" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--ow-edge);display:flex;flex-direction:column;gap:6px;"></div>
+          </div>
+
+          <div class="section-head">
+            <div>
+              <h1 class="section-title">Your Library &amp; Active Jobs</h1>
+              <p class="section-sub">Downloaded models, active cross-seed swarms, and local GGUF runtimes.</p>
+            </div>
+            <div class="filter-bar" id="lib-filters">
+              <button class="chip active" data-lib-filter="all" type="button">All</button>
+              <button class="chip" data-lib-filter="gguf" type="button">GGUF</button>
+              <button class="chip" data-lib-filter="jobs" type="button">Active Jobs</button>
+            </div>
+          </div>
+
+          <div id="library-list" class="card-list"></div>
+        </section>
+
+        <section id="view-discover" class="hidden">
+          <div class="section-head">
+            <div>
+              <h1 class="section-title">Discover Open Weights</h1>
+              <p class="section-sub">Full NostrFace catalog (edge stats.json + live Nostr relays).</p>
+            </div>
+          </div>
+          <div class="search-row">
+            <input id="discover-search" class="search-input" type="text" placeholder="Search models or datasets (e.g. DeepSeek, Qwen, Llama, GGUF)..." />
+            <div class="filter-bar" id="disc-filters">
+              <button class="chip active" data-disc-filter="all" type="button">All</button>
+              <button class="chip" data-disc-filter="gguf" type="button">GGUF</button>
+              <button class="chip" data-disc-filter="safetensors" type="button">Safetensors</button>
+              <button class="chip" data-disc-filter="dataset" type="button">Datasets</button>
+              <button class="chip" data-disc-filter="endangered" type="button">Endangered</button>
+            </div>
+          </div>
+          <div id="discover-list" class="card-list"></div>
+        </section>
+
+        <section id="view-relays" class="hidden">
+          <div class="section-head">
+            <div>
+              <h1 class="section-title">Nostr Relays</h1>
+              <p class="section-sub">Active relays queried by the local daemon and <span class="mono">HF_ENDPOINT</span> proxy. Persisted in <span class="mono">seeder.json</span>.</p>
+            </div>
+            <div class="card-actions">
+              <button id="btn-probe-relays" type="button" class="btn ow-btn-secondary btn-sm">Test Connections</button>
+              <button id="btn-reset-relays" type="button" class="btn ow-btn-secondary btn-sm">Reset Defaults</button>
+            </div>
+          </div>
+
+          <form id="relay-add-form" class="search-row">
+            <input id="relay-input" class="search-input mono" type="text" placeholder="wss://relay.example.com" autocomplete="off" spellcheck="false" />
+            <button id="btn-add-relay" type="submit" class="btn ow-btn-primary">Add Relay</button>
+          </form>
+
+          <div id="relays-list" class="card-list"></div>
+        </section>
+
+        <section id="view-autopilot" class="hidden">
+          <div class="section-head">
+            <div>
+              <h1 class="section-title">Autopilot &amp; Local Mirror</h1>
+              <p class="section-sub">Persisted in <span id="cfg-path" class="mono">~/.config/nostrface/seeder.json</span>.</p>
+            </div>
+            <button id="btn-save-pledge" type="button" class="btn ow-btn-primary">Save Settings</button>
+          </div>
+
+          <div class="settings-stack">
+            <div class="card ow-bar-host">
+              <div style="font-weight:600;font-size:14px;">Autopilot Community Seeder (<span class="mono">nf pledge</span>)</div>
+              <div style="font-size:12px;color:var(--ow-ink-dim);margin-top:2px;">Set your disk budget and upload cap once to help keep open-weight swarms alive.</div>
+
+              <div class="settings-grid">
+                <div>
+                  <div class="status-row" style="margin-bottom:6px;">
+                    <label for="slider-disk" style="font-weight:500;">Max Disk Space</label>
+                    <span id="val-disk" class="mono" style="color:var(--ow-primary);font-weight:600;">50 GB</span>
+                  </div>
+                  <input id="slider-disk" type="range" min="10" max="500" step="10" value="50" />
+                  <div id="disk-pixel-bar"></div>
+                  <div class="status-row mono" style="font-size:11px;color:var(--ow-ink-faint);margin-top:6px;">
+                    <span id="val-disk-used">Used: 0 B</span>
+                    <span id="val-disk-free">Free: —</span>
+                  </div>
+                </div>
+                <div>
+                  <div class="status-row" style="margin-bottom:6px;">
+                    <label for="slider-upload" style="font-weight:500;">Upload Speed Limit</label>
+                    <span id="val-upload" class="mono" style="color:var(--ow-primary);font-weight:600;">5 MB/s</span>
+                  </div>
+                  <input id="slider-upload" type="range" min="1" max="50" step="1" value="5" />
+                  <div class="status-row mono" style="font-size:11px;color:var(--ow-ink-faint);margin-top:6px;">
+                    <span>Gentle on home Wi-Fi</span>
+                    <span>1 – 50 MB/s</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="switch-row" style="margin-top:16px;">
+                <div>
+                  <div style="font-weight:500;">Include local caches (Ollama, LM Studio, HF)</div>
+                  <div style="font-size:11.5px;color:var(--ow-ink-dim);">Automatically cross-seed verified models already on disk.</div>
+                </div>
+                <button id="sw-cross-seed" type="button" class="switch on" role="switch" aria-checked="true"></button>
+              </div>
+
+              <div class="switch-row" style="margin-top:12px;">
+                <div>
+                  <div style="font-weight:500;">Launch at login</div>
+                  <div style="font-size:11.5px;color:var(--ow-ink-dim);">Installs or removes the macOS LaunchAgent / Linux systemd user unit.</div>
+                </div>
+                <button id="sw-autostart" type="button" class="switch" role="switch" aria-checked="false"></button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div style="font-weight:600;font-size:14px;">Local Hugging Face Mirror (<span class="mono">HF_ENDPOINT</span>)</div>
+              <div style="font-size:12px;color:var(--ow-ink-dim);margin-top:2px;">Point <span class="mono">transformers</span>, <span class="mono">vllm</span>, or <span class="mono">huggingface_hub</span> at this local P2P + IPFS verified mirror.</div>
+              <div id="hf-copy-box" class="code-bar ow-copy-box">
+                <code id="hf-cmd">export HF_ENDPOINT=...</code>
+                <button id="btn-copy-hf" type="button" class="btn ow-btn-secondary btn-sm">Copy</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="status-row" style="align-items:flex-start;">
+                <div>
+                  <div style="font-weight:600;font-size:14px;">Nostr Signing Key (<span class="mono">nKey</span>)</div>
+                  <div style="font-size:12px;color:var(--ow-ink-dim);margin-top:2px;">Used to sign <span class="mono">kind:2003</span> model events when publishing local models. Stored locally with <span class="mono">0600</span> permissions in <span id="nkey-path" class="mono">~/.config/nostrface/nkey</span>.</div>
+                </div>
+                <span id="nkey-badge" class="tag">Not configured</span>
+              </div>
+
+              <div id="nkey-npub-box" class="code-bar ow-copy-box hidden">
+                <code id="nkey-npub">npub1...</code>
+                <button id="btn-copy-npub" type="button" class="btn ow-btn-secondary btn-sm">Copy npub</button>
+              </div>
+
+              <div id="nkey-reveal-box" class="code-bar ow-copy-box hidden" style="border-color:var(--ow-warn);">
+                <code id="nkey-nsec-val" style="color:var(--ow-warn);">nsec1...</code>
+                <button id="btn-copy-nsec" type="button" class="btn ow-btn-secondary btn-sm">Copy nsec</button>
+              </div>
+
+              <div class="card-actions" style="margin-top:12px;flex-wrap:wrap;">
+                <button id="btn-nkey-generate" type="button" class="btn ow-btn-primary btn-sm">Generate New Key</button>
+                <button id="btn-nkey-reveal" type="button" class="btn ow-btn-secondary btn-sm hidden">Reveal nsec</button>
+                <button id="btn-nkey-clear" type="button" class="btn btn-danger btn-sm hidden">Remove Key</button>
+              </div>
+
+              <form id="nkey-import-form" class="search-row" style="margin-top:12px;margin-bottom:0;">
+                <input id="nkey-import-input" class="search-input mono" type="password" placeholder="Import existing nsec1... or 64-char hex secret key" autocomplete="off" spellcheck="false" />
+                <button id="btn-nkey-import" type="submit" class="btn ow-btn-secondary btn-sm">Import nKey</button>
+              </form>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="publish-modal" class="overlay hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <div id="pub-modal-title" style="font-weight:600;font-size:14px;">Publish &amp; Seed Local Model</div>
+          <div id="pub-modal-sub" class="mono" style="font-size:11px;color:var(--ow-ink-dim);">Zero-copy .gguf symlink · kind:2003 · auto-seed</div>
+        </div>
+        <button id="pub-close" type="button" class="btn ow-btn-secondary btn-sm">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="kv-box">
+          <div class="kv-label">Model ID (--id)</div>
+          <input id="pub-model-id" class="search-input mono" type="text" style="width:100%;margin-top:4px;" placeholder="ollama/model-name" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="kv-box">
+          <div class="kv-label">Signing Identity (nKey)</div>
+          <div id="pub-nkey-row" class="status-row" style="margin-top:4px;">
+            <span id="pub-nkey-text" class="mono" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Not configured</span>
+            <button id="pub-gen-nkey" type="button" class="btn ow-btn-secondary btn-sm hidden">Generate nKey</button>
+          </div>
+        </div>
+        <div id="pub-summary" class="mono" style="font-size:11px;color:var(--ow-ink-dim);"></div>
+        <div class="status-row" style="padding-top:10px;border-top:1px solid var(--ow-edge);">
+          <span class="mono" style="font-size:10.5px;color:var(--ow-ink-faint);">This machine becomes the initial seeder</span>
+          <button id="pub-confirm" type="button" class="btn ow-btn-primary btn-sm">Publish &amp; Seed</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="slice-modal" class="overlay hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <div id="slice-modal-title" style="font-weight:600;font-size:14px;">Select 8 GiB Slice</div>
+          <div id="slice-modal-sub" style="font-size:11.5px;color:var(--ow-ink-dim);">Deterministic BEP-47/52 piece-aligned slices</div>
+        </div>
+        <button id="slice-close" type="button" class="btn ow-btn-secondary btn-sm">Close</button>
+      </div>
+      <div class="modal-body">
+        <div id="slice-grid" class="slice-grid"></div>
+        <div class="status-row" style="padding-top:10px;border-top:1px solid var(--ow-edge);">
+          <span id="slice-info" class="mono" style="font-size:11.5px;color:var(--ow-ink-dim);">Selected: s00</span>
+          <button id="slice-confirm" type="button" class="btn ow-btn-primary btn-sm">Pull &amp; Seed Slice</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="detail-drawer" class="drawer hidden">
+    <div class="modal-head">
+      <div style="min-width:0;">
+        <div id="drawer-title" style="font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Model</div>
+        <div id="drawer-sub" class="mono" style="font-size:11px;color:var(--ow-ink-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">org/repo</div>
+      </div>
+      <button id="drawer-close" type="button" class="btn ow-btn-secondary btn-sm">Close</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </div>
+
+  <div id="toast-wrap" class="toast-wrap"></div>
+
+  <script>
+    const TOKEN = "__NF_SESSION_TOKEN__";
+    const state = {
+      tab: "library",
+      libFilter: "all",
+      discFilter: "all",
+      discLimit: 60,
+      search: "",
+      status: null,
+      catalog: [],
+      catalogLoading: true,
+      scan: null,
+      sliceRepo: null,
+      sliceList: [],
+      sliceSelected: "s00",
+      drawerItem: null,
+      runtimeChoice: "auto",
+      diskGb: 50,
+      uploadMbps: 5,
+      includeCrossSeed: true,
+      autoStart: false,
+      configDirty: false,
+      relayProbes: {},
+      relaysProbedOnce: false,
+      relaysProbing: false,
+      publishTarget: null,
+      revealedNsec: null
+    };
+
+    function fmtBytes(n) {
+      if (!n || n <= 0) return "0 B";
+      const units = ["B", "KB", "MB", "GB", "TB"];
+      let v = n, i = 0;
+      while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+      return `${v >= 10 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function pixelBarHtml(filled, total, tone = "ok", wide = false, animated = false) {
+      const cls = tone === "danger" ? "ow-bar-filled-danger"
+        : tone === "warn" ? "ow-bar-filled-warn"
+        : tone === "info" ? "ow-bar-filled-info"
+        : "ow-bar-filled-ok";
+      let blocks = "";
+      for (let i = 0; i < total; i++) {
+        const isFilled = i < filled;
+        const anim = animated && isFilled ? " ow-bar-active" : "";
+        blocks += `<span class="ow-bar-block ${isFilled ? cls : "ow-pixel-dither"}${anim}" style="--ow-i:${i}"></span>`;
+      }
+      return `<span class="ow-pixel-bar${wide ? " wide" : ""}" aria-hidden="true">${blocks}</span>`;
+    }
+
+    function healthPill(seeders) {
+      const s = Number(seeders || 0);
+      if (s >= 10) {
+        return `<span class="health health-immortal">${pixelBarHtml(5, 5, "ok")} IMMORTAL · ${s}</span>`;
+      }
+      if (s >= 3) {
+        return `<span class="health health-vulnerable">${pixelBarHtml(3, 5, "warn")} VULNERABLE · ${s}</span>`;
+      }
+      return `<span class="health health-endangered">${pixelBarHtml(Math.max(1, s), 5, "danger")} ENDANGERED · ${s}</span>`;
+    }
+
+    function toast(msg) {
+      const wrap = document.getElementById("toast-wrap");
+      const el = document.createElement("div");
+      el.className = "toast";
+      el.textContent = msg;
+      wrap.appendChild(el);
+      setTimeout(() => el.remove(), 3000);
+    }
+
+    function flashBox(id) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.classList.remove("ow-copied-flash");
+      void el.offsetWidth;
+      el.classList.add("ow-copied-flash");
+    }
+
+    function copyText(txt, label, flashId) {
+      if (flashId) flashBox(flashId);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(() => toast(label)).catch(() => fallbackCopy(txt, label));
+      } else { fallbackCopy(txt, label); }
+    }
+    function fallbackCopy(txt, label) {
+      const ta = document.createElement("textarea");
+      ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); } catch (_) {}
+      ta.remove(); toast(label);
+    }
+
+    async function apiGet(path) {
+      const res = await fetch(path, { headers: { "Accept": "application/json" } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    }
+
+    async function apiPost(path, body) {
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-NF-Token": TOKEN },
+        body: JSON.stringify(body || {})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function loadStatus() {
+      try {
+        const s = await apiGet("/api/local/status");
+        state.status = s;
+        if (!state.configDirty && s.config) {
+          state.diskGb = Math.max(10, Math.min(500, Math.round((s.config.diskBudgetBytes || 53687091200) / (1024 ** 3))));
+          state.uploadMbps = Math.max(1, Math.min(50, Math.round((s.config.uploadLimitBytes || 5242880) / (1024 ** 2))));
+          state.includeCrossSeed = s.config.includeCrossSeed !== false;
+          state.autoStart = Boolean(s.config.autoStart);
+        }
+        if (!state.scan && s.lastScan) {
+          state.scan = s.lastScan;
+          renderScanResults(state.scan);
+        }
+        renderChrome();
+        renderLibrary();
+        renderRelays();
+        renderAutopilot();
+      } catch (e) {
+        document.getElementById("top-status").textContent = "Offline";
+        document.getElementById("top-dot").className = "dot dot-gray";
+      }
+    }
+
+    async function loadCatalog(force = false) {
+      state.catalogLoading = true;
+      const countEl = document.getElementById("nav-disc-count");
+      if (state.catalog.length === 0) {
+        countEl.textContent = "…";
+        countEl.classList.add("ow-pulse");
+        renderDiscover();
+      }
+      try {
+        const data = await apiGet(force ? "/api/local/catalog?refresh=1" : "/api/local/catalog");
+        state.catalog = data.items || [];
+        state.catalogLoading = false;
+        countEl.classList.remove("ow-pulse");
+        countEl.textContent = state.catalog.length;
+        renderDiscover();
+      } catch (e) {
+        state.catalogLoading = false;
+        countEl.classList.remove("ow-pulse");
+        countEl.textContent = state.catalog.length;
+        if (state.catalog.length === 0) {
+          document.getElementById("discover-list").innerHTML = `<div class="empty-state">Could not load catalog yet: ${esc(e.message)}</div>`;
+        }
+      }
+    }
+
+    function renderScanResults(data) {
+      if (!data) return;
+      const roots = data.rootsScanned || [];
+      const matched = data.matched || [];
+      const ollamaModels = data.ollamaModels || [];
+      const unmatchedOllama = ollamaModels.filter(m => !m.matchedOnRelays);
+      const totalBytes = matched.reduce((a, m) => a + (m.totalSize || 0), 0);
+      const ollamaBytes = ollamaModels.reduce((a, m) => a + (m.totalSize || 0), 0);
+      if (matched.length > 0) {
+        document.getElementById("scan-headline").textContent =
+          `Found ${matched.length} local model${matched.length === 1 ? "" : "s"} (${fmtBytes(totalBytes)}) ready to cross-seed`;
+      } else if (ollamaModels.length > 0) {
+        document.getElementById("scan-headline").textContent =
+          `Detected ${ollamaModels.length} local Ollama model${ollamaModels.length === 1 ? "" : "s"} (${fmtBytes(ollamaBytes)}) — 0 relay swarm matches yet`;
+      } else {
+        document.getElementById("scan-headline").textContent =
+          `Scanned ${roots.length} local cache folder${roots.length === 1 ? "" : "s"} — no complete relay matches yet`;
+      }
+      document.getElementById("scan-sub").textContent = roots.length > 0
+        ? `Detected stores: ${roots.map(r => r.kind).join(", ")}`
+        : "Install Ollama, LM Studio, or Hugging Face models, or pull from Discover.";
+      const box = document.getElementById("scan-results");
+      if (matched.length > 0 || unmatchedOllama.length > 0) {
+        box.classList.remove("hidden");
+        const matchedHtml = matched.map(m => `
+          <div class="status-row" style="padding:7px 10px;border-radius:4px;background:var(--ow-panel-subtle);border:1px solid var(--ow-edge);">
+            <div>
+              <div style="font-weight:600;font-size:12px;">${esc(m.modelId)}</div>
+              <div class="mono" style="font-size:10.5px;color:var(--ow-ink-dim);">${esc((m.sources || []).join(", "))} · ${fmtBytes(m.totalSize)} · SHA-256 matched</div>
+            </div>
+            <span class="health health-immortal">0 extra disk</span>
+          </div>
+        `).join("");
+        const ollamaHtml = unmatchedOllama.map(m => `
+          <div class="status-row" style="padding:7px 10px;border-radius:4px;background:var(--ow-panel-subtle);border:1px solid var(--ow-edge);">
+            <div>
+              <div style="font-weight:600;font-size:12px;">${esc(m.name)}</div>
+              <div class="mono" style="font-size:10.5px;color:var(--ow-ink-dim);">ollama · ${fmtBytes(m.totalSize)}${m.sha256 ? ` · sha256:${esc(m.sha256.slice(0, 12))}` : ""}</div>
+            </div>
+            <div class="card-actions">
+              <span class="tag" title="No byte-identical kind:2003 swarm found on your configured relays yet">not on relays yet</span>
+              ${m.sha256 ? `<button type="button" class="btn ow-btn-primary btn-sm" data-publish-ollama="${esc(m.sha256)}">Publish &amp; Seed</button>` : ""}
+            </div>
+          </div>
+        `).join("");
+        box.innerHTML = matchedHtml + ollamaHtml;
+      } else {
+        box.classList.add("hidden");
+      }
+    }
+
+    async function runScan() {
+      const btn = document.getElementById("btn-scan-local");
+      btn.textContent = "Scanning…";
+      btn.disabled = true;
+      try {
+        const data = await apiGet("/api/local/scan");
+        state.scan = data;
+        renderScanResults(data);
+        const matched = data.matched || [];
+        const ollamaModels = data.ollamaModels || [];
+        const ollamaNote = ollamaModels.length > 0
+          ? ` · ${ollamaModels.length} Ollama model${ollamaModels.length === 1 ? "" : "s"} detected`
+          : "";
+        toast(`Local scan complete (${matched.length} relay match${matched.length === 1 ? "" : "es"}${ollamaNote})`);
+      } catch (e) {
+        toast(`Scan error: ${e.message}`);
+      } finally {
+        btn.textContent = "Scan Disk";
+        btn.disabled = false;
+      }
+    }
+
+    function renderChrome() {
+      const s = state.status;
+      if (!s) return;
+      const endpoint = s.endpoint || window.location.origin;
+      const jobs = s.jobs || [];
+      const activeJobs = jobs.filter(j => j.status === "running" || j.status === "downloading").length;
+      const runner = s.runner;
+      document.getElementById("top-status").textContent = runner && runner.running
+        ? `Run :${runner.port}`
+        : activeJobs > 0 ? `${activeJobs} Active` : "Ready";
+      document.getElementById("pop-endpoint").textContent = endpoint;
+      document.getElementById("pop-events").textContent = s.indexedEvents ?? 0;
+      document.getElementById("pop-jobs").textContent = activeJobs;
+      document.getElementById("pop-runner").textContent = runner && runner.running ? `${runner.runtime} :${runner.port}` : "Idle";
+      const relayCount = (s.relays || []).length;
+      document.getElementById("rail-relays").textContent = relayCount;
+      const navRelays = document.getElementById("nav-relays-count");
+      if (navRelays) navRelays.textContent = relayCount;
+      document.getElementById("rail-disk").textContent = fmtBytes(s.diskUsedBytes || 0);
+      document.getElementById("hf-cmd").textContent = `export HF_ENDPOINT=${endpoint}`;
+      document.getElementById("cfg-path").textContent = s.configPath || "~/.config/nostrface/seeder.json";
+      document.getElementById("nav-auto-dot").className = state.includeCrossSeed ? "dot dot-green" : "dot dot-gray";
+      renderSeedViz(s);
+    }
+
+    function fmtUptime(sec) {
+      const s = Number(sec || 0);
+      if (s < 60) return `${s}s`;
+      if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+      return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+    }
+
+    function renderSeedViz(s) {
+      const st = s.seedStats || {};
+      const sh = st.swarmHealth || {};
+      const activeJobs = Number(st.activeJobs || 0);
+      const activeSeedJobs = Number(st.activeSeedJobs || 0);
+      const localCount = Number(st.localModelsCount || 0);
+      const usedBytes = Number(s.diskUsedBytes || 0);
+      const budgetBytes = Number(st.diskBudgetBytes || (state.diskGb * 1024 ** 3));
+      const uploadCap = Number(st.uploadLimitBytes || (state.uploadMbps * 1024 ** 2));
+
+      const railSeed = document.getElementById("rail-seeding");
+      if (railSeed) railSeed.textContent = activeSeedJobs > 0 ? `${activeSeedJobs} active` : `${localCount} local`;
+
+      document.getElementById("kpi-swarms").textContent = activeSeedJobs > 0 ? `${activeSeedJobs} seeding` : `${localCount} ready`;
+      document.getElementById("kpi-swarms-sub").textContent = `BT :${st.btPort || 51413} · ${activeJobs} job${activeJobs === 1 ? "" : "s"}`;
+
+      document.getElementById("kpi-disk").textContent = fmtBytes(usedBytes);
+      const diskBlocks = Math.min(12, Math.round((usedBytes / Math.max(1, budgetBytes)) * 12));
+      document.getElementById("kpi-disk-bar").innerHTML = pixelBarHtml(diskBlocks, 12, diskBlocks >= 10 ? "warn" : "ok", true, false);
+      document.getElementById("kpi-disk-sub").textContent = `of ${fmtBytes(budgetBytes)} budget`;
+
+      const uploadedBytes = Number(st.uploadedBytes || 0);
+      document.getElementById("kpi-upload").textContent = `${fmtBytes(uploadCap)}/s`;
+      document.getElementById("kpi-upload-sub").textContent = `${fmtBytes(uploadedBytes)} uploaded · ${st.maxConns || 40} conns`;
+
+      const totalModels = Number(sh.totalModels || 0);
+      document.getElementById("kpi-catalog").textContent = `${totalModels} models`;
+      document.getElementById("kpi-catalog-sub").textContent = `${fmtBytes(sh.catalogBytes || 0)} · ${sh.withIpfs || 0} IPFS`;
+
+      document.getElementById("viz-uptime").textContent = `uptime ${fmtUptime(st.uptimeSecs)}`;
+      document.getElementById("viz-spark-right").textContent = `${activeSeedJobs} seeding · ${fmtBytes(uploadedBytes)} up`;
+
+      const hist = st.history || [];
+      const padded = Array.from({ length: 24 }, (_, i) => {
+        const idx = i - (24 - hist.length);
+        return idx >= 0 ? hist[idx] : null;
+      });
+      const maxVal = Math.max(1, ...padded.map(p => p ? (p.activeJobs * 3 + p.localModels) : 0));
+      document.getElementById("seed-spark").innerHTML = padded.map((p, i) => {
+        const val = p ? (p.activeJobs * 3 + p.localModels) : 0;
+        const pct = p ? Math.max(12, Math.round((val / maxVal) * 100)) : 8;
+        const isActive = p && (p.activeJobs > 0 || p.localModels > 0);
+        const title = p ? `${p.activeJobs} active jobs, ${p.localModels} local models` : "waiting for sample";
+        return `<div class="spark-col" title="${esc(title)}"><div class="spark-bar${isActive ? "" : " idle"}" style="height:${pct}%;--ow-i:${i}"></div></div>`;
+      }).join("");
+
+      const eq = document.getElementById("rail-eq");
+      if (eq) {
+        const tail = padded.slice(-12);
+        eq.innerHTML = tail.map(p => {
+          const val = p ? (p.activeJobs * 3 + p.localModels) : 0;
+          const h = p ? Math.max(25, Math.round((val / maxVal) * 100)) : 20;
+          const on = p && (p.activeJobs > 0 || p.localModels > 0);
+          return `<span class="${on ? "on" : ""}" style="height:${h}%"></span>`;
+        }).join("");
+      }
+
+      const imm = Number(sh.immortal || 0);
+      const vul = Number(sh.vulnerable || 0);
+      const end = Number(sh.endangered || 0);
+      const sum = Math.max(1, imm + vul + end);
+      document.getElementById("leg-immortal").textContent = imm;
+      document.getElementById("leg-vulnerable").textContent = vul;
+      document.getElementById("leg-endangered").textContent = end;
+      const bar = document.getElementById("swarm-health-bar");
+      if (imm + vul + end === 0) {
+        bar.innerHTML = pixelBarHtml(0, 24, "ok", true, false);
+      } else {
+        const segs = [];
+        if (imm > 0) segs.push(`<div class="health-seg ow-bar-filled-ok" style="width:${(imm / sum) * 100}%" title="Immortal: ${imm}"></div>`);
+        if (vul > 0) segs.push(`<div class="health-seg ow-bar-filled-warn" style="width:${(vul / sum) * 100}%" title="Vulnerable: ${vul}"></div>`);
+        if (end > 0) segs.push(`<div class="health-seg ow-bar-filled-danger" style="width:${(end / sum) * 100}%" title="Endangered: ${end}"></div>`);
+        bar.innerHTML = segs.join("");
+      }
+    }
+
+    function renderLibrary() {
+      const s = state.status;
+      const container = document.getElementById("library-list");
+      if (!s) {
+        container.innerHTML = `<div class="empty-state">Connecting to local NostrFace daemon…</div>`;
+        return;
+      }
+      const jobs = s.jobs || [];
+      const localModels = s.localModels || [];
+      const runner = s.runner || { running: false };
+      document.getElementById("nav-lib-count").textContent = jobs.length + localModels.length;
+
+      const activeCs = jobs.find(j => j.kind === "cross-seed" && (j.status === "scanning" || j.status === "seeding" || j.status === "watching"));
+      const csBtn = document.getElementById("btn-start-cross-seed");
+      if (csBtn) {
+        if (activeCs) {
+          csBtn.textContent = "Stop Cross-Seed";
+          csBtn.className = "btn btn-danger btn-sm";
+          csBtn.dataset.active = "1";
+          if (!state.scan) {
+            document.getElementById("scan-headline").textContent = "Serving local model caches";
+            document.getElementById("scan-sub").textContent = activeCs.message || "Background cross-seed daemon is running.";
+          }
+        } else {
+          csBtn.textContent = "Seed Local Models";
+          csBtn.className = "btn ow-btn-primary btn-sm";
+          csBtn.dataset.active = "0";
+          if (!state.scan) {
+            document.getElementById("scan-headline").textContent = "Scan Ollama, LM Studio & Hugging Face caches";
+            document.getElementById("scan-sub").textContent = "Cross-seed models already on your disk with zero extra storage and strict SHA-256 verification.";
+          }
+        }
+      }
+
+      let cards = [];
+      for (const j of jobs) {
+        if (state.libFilter === "gguf" && !String(j.modelId || "").toLowerCase().includes("gguf")) continue;
+        const st = String(j.status || "");
+        const isScanning = st === "scanning" || st === "downloading" || st === "running";
+        const isSeeding = st === "seeding";
+        const isWatching = st === "watching";
+        const canStop = j.kind === "cross-seed" && (isScanning || isSeeding || isWatching);
+        const barHtml = isSeeding
+          ? pixelBarHtml(20, 20, "ok", true, true)
+          : isScanning
+          ? pixelBarHtml(9, 20, "info", true, true)
+          : st === "completed"
+          ? pixelBarHtml(20, 20, "ok", true, false)
+          : st === "error"
+          ? pixelBarHtml(4, 20, "danger", true, false)
+          : "";
+        const statusBadge = isSeeding
+          ? `<span class="health health-immortal">SEEDING</span>`
+          : isWatching
+          ? `<span class="tag" style="color:var(--ow-primary);border-color:var(--ow-edge-strong);">watching</span>`
+          : `<span class="tag">${esc(st)}</span>`;
+        const canDismiss = !canStop && (st === "stopped" || st === "completed" || st === "error");
+        cards.push(`
+          <div class="card ow-bar-host">
+            <div class="card-row">
+              <div class="card-main">
+                <div class="card-title-row">
+                  <span class="card-title">${esc(j.modelId || j.kind)}</span>
+                  <span class="tag tag-info">${esc(j.kind)}${j.slice ? " · " + esc(j.slice) : ""}</span>
+                  ${statusBadge}
+                </div>
+                <div class="card-meta">
+                  <span class="mono">${esc(j.message || "")}</span>
+                </div>
+              </div>
+              ${canStop ? `<div class="card-actions"><button class="btn btn-danger btn-sm" data-stop-cross-seed="1" type="button">Stop</button></div>` : canDismiss ? `<div class="card-actions"><button class="btn ow-btn-secondary btn-sm" data-dismiss-job="${j.id}" type="button">Dismiss</button></div>` : ""}
+            </div>
+            ${barHtml}
+          </div>
+        `);
+      }
+
+      if (state.libFilter !== "jobs") {
+        for (const m of localModels) {
+          const isGguf = Boolean(m.isGguf);
+          if (state.libFilter === "gguf" && !isGguf) continue;
+          const isRunning = runner.running && runner.modelId === m.modelId;
+          cards.push(`
+            <div class="card ow-bar-host">
+              <div class="card-row">
+                <div class="card-main">
+                  <div class="card-title-row">
+                    <button class="card-title" data-open-local="${esc(m.modelId)}" type="button">${esc(m.modelId)}</button>
+                    ${isGguf ? `<span class="tag">GGUF</span>` : `<span class="tag">Local</span>`}
+                    <span class="health health-immortal">${pixelBarHtml(5, 5, "ok")} READY</span>
+                  </div>
+                  <div class="card-meta">
+                    <span class="mono">${fmtBytes(m.sizeBytes)}</span>
+                    <span>·</span>
+                    <span class="mono">${esc(m.path)}</span>
+                  </div>
+                </div>
+                <div class="card-actions">
+                  ${isGguf ? (isRunning
+                    ? `<button class="btn btn-danger btn-sm" data-stop-run="1" type="button">:${runner.port} · Stop</button>`
+                    : `<button class="btn ow-btn-primary btn-sm" data-run-gguf="${esc(m.modelId)}" type="button">▷ Run</button>`
+                  ) : ""}
+                  <button class="btn ow-btn-secondary btn-sm" data-open-local="${esc(m.modelId)}" type="button">Details</button>
+                </div>
+              </div>
+            </div>
+          `);
+        }
+      }
+
+      if (cards.length === 0) {
+        container.innerHTML = `<div class="empty-state">No models in your local library yet. Click <strong>Scan Disk</strong> above or pull a model from <strong>Discover</strong>.</div>`;
+      } else {
+        container.innerHTML = cards.join("");
+      }
+    }
+
+    function renderDiscover() {
+      const container = document.getElementById("discover-list");
+      if (state.catalogLoading && state.catalog.length === 0) {
+        container.innerHTML = `
+          <div class="card">
+            <div class="card-row">
+              <div class="card-main">
+                <div class="card-title-row">
+                  <span class="dot dot-green ow-pulse"></span>
+                  <span class="card-title">Loading NostrFace catalog…</span>
+                </div>
+                <div class="card-meta mono">Fetching edge stats.json + merging live Nostr relays</div>
+              </div>
+            </div>
+            ${pixelBarHtml(10, 20, "info", true, true)}
+          </div>
+        `;
+        return;
+      }
+      const q = state.search.trim().toLowerCase();
+      const filtered = state.catalog.filter(item => {
+        const fmts = (item.formats || []).map(f => f.toLowerCase());
+        if (state.discFilter === "gguf" && !fmts.includes("gguf") && !item.modelId.toLowerCase().includes("gguf")) return false;
+        if (state.discFilter === "safetensors" && !fmts.includes("safetensors")) return false;
+        if (state.discFilter === "dataset" && item.type !== "dataset") return false;
+        if (state.discFilter === "endangered" && Number(item.seeders || 0) >= 3) return false;
+        if (q && !(item.modelId.toLowerCase().includes(q) || (item.title || "").toLowerCase().includes(q))) return false;
+        return true;
+      });
+
+      if (filtered.length === 0) {
+        container.innerHTML = `<div class="empty-state">No matching models found in catalog.</div>`;
+        return;
+      }
+
+      const visible = filtered.slice(0, state.discLimit);
+      const cardsHtml = visible.map(m => {
+        const isGguf = (m.formats || []).some(f => f.toLowerCase() === "gguf") || m.modelId.toLowerCase().includes("gguf");
+        return `
+          <div class="card ow-bar-host">
+            <div class="card-row">
+              <div class="card-main">
+                <div class="card-title-row">
+                  <button class="card-title" data-open-cat="${esc(m.modelId)}" type="button">${esc(m.modelId)}</button>
+                  ${(m.formats || []).slice(0, 2).map(f => `<span class="tag">${esc(f)}</span>`).join("")}
+                  ${healthPill(m.seeders)}
+                  ${(m.ipfsCids || []).length > 0 ? `<span class="tag">IPFS</span>` : ""}
+                </div>
+                <div class="card-meta">
+                  <span class="mono">${fmtBytes(m.totalSize)}</span>
+                  <span>·</span>
+                  <span>${m.fileCount || 0} files</span>
+                  ${m.sliceCount > 1 ? `<span>·</span><span class="mono">${m.sliceCount} slices</span>` : ""}
+                </div>
+              </div>
+              <div class="card-actions">
+                ${isGguf ? `<button class="btn ow-btn-secondary btn-sm" data-run-gguf="${esc(m.modelId)}" type="button">▷ Run</button>` : ""}
+                ${m.sliceCount > 1 ? `<button class="btn ow-btn-secondary btn-sm" data-pick-slices="${esc(m.modelId)}" type="button">Seed 8 GB Slice</button>` : ""}
+                <button class="btn ow-btn-primary btn-sm" data-pull-full="${esc(m.modelId)}" type="button">Download</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      const remaining = filtered.length - visible.length;
+      const footerHtml = remaining > 0 ? `
+        <div class="status-row" style="padding:10px 4px 2px;">
+          <span class="mono" style="font-size:11.5px;color:var(--ow-ink-dim);">Showing ${visible.length} of ${filtered.length}</span>
+          <button id="btn-load-more" type="button" class="btn ow-btn-secondary btn-sm">Load More (+${Math.min(60, remaining)})</button>
+        </div>
+      ` : filtered.length > 60 ? `
+        <div class="mono" style="padding:8px 4px;font-size:11px;color:var(--ow-ink-faint);text-align:center;">Showing all ${filtered.length} matching models</div>
+      ` : "";
+
+      container.innerHTML = cardsHtml + footerHtml;
+    }
+
+    function probeRelayLatency(url, timeoutMs = 3000) {
+      return new Promise(resolve => {
+        const t0 = performance.now();
+        let done = false;
+        let ws;
+        const finish = (ok, ms) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try { if (ws && ws.readyState < 2) ws.close(); } catch (_) {}
+          resolve({ status: ok ? "online" : "offline", latencyMs: ok ? Math.max(1, Math.round(ms)) : null });
+        };
+        const timer = setTimeout(() => finish(false, null), timeoutMs);
+        try {
+          ws = new WebSocket(url);
+          ws.onopen = () => finish(true, performance.now() - t0);
+          ws.onerror = () => finish(false, null);
+          ws.onclose = () => { if (!done) finish(false, null); };
+        } catch (_) {
+          finish(false, null);
+        }
+      });
+    }
+
+    async function probeAllRelays() {
+      const relays = (state.status && state.status.relays) || [];
+      if (relays.length === 0 || state.relaysProbing) return;
+      state.relaysProbing = true;
+      state.relaysProbedOnce = true;
+      const btn = document.getElementById("btn-probe-relays");
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<span class="dot dot-green ow-pulse"></span><span>Testing…</span>`;
+      }
+      for (const r of relays) state.relayProbes[r] = { status: "checking", latencyMs: null };
+      renderRelays();
+      try {
+        await Promise.all(relays.map(async url => {
+          state.relayProbes[url] = await probeRelayLatency(url, 3000);
+          renderRelays();
+        }));
+      } finally {
+        state.relaysProbing = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Test Connections";
+        }
+      }
+    }
+
+    function renderRelays() {
+      const container = document.getElementById("relays-list");
+      if (!container) return;
+      const s = state.status;
+      if (!s) {
+        container.innerHTML = `<div class="empty-state">Connecting to local NostrFace daemon…</div>`;
+        return;
+      }
+      const relays = s.relays || [];
+      const defaults = new Set((s.defaultRelays || []).map(r => r.toLowerCase()));
+      if (relays.length === 0) {
+        container.innerHTML = `<div class="empty-state">No relays configured. Add a <span class="mono">wss://</span> relay above or click <strong>Reset Defaults</strong>.</div>`;
+        return;
+      }
+      container.innerHTML = relays.map(url => {
+        const probe = state.relayProbes[url];
+        const isDefault = defaults.has(url.toLowerCase());
+        let badge = `<span class="tag">untested</span>`;
+        if (probe) {
+          if (probe.status === "checking") {
+            badge = `<span class="tag tag-info ow-pulse">checking…</span>`;
+          } else if (probe.status === "online") {
+            badge = `<span class="health health-immortal">ONLINE · ${probe.latencyMs} ms</span>`;
+          } else {
+            badge = `<span class="health health-endangered">OFFLINE</span>`;
+          }
+        }
+        const disableRm = relays.length <= 1 ? `disabled title="At least one relay is required" style="opacity:0.45;cursor:not-allowed;"` : "";
+        return `
+          <div class="card">
+            <div class="card-row">
+              <div class="card-main">
+                <div class="card-title-row">
+                  <span class="card-title mono">${esc(url)}</span>
+                  ${badge}
+                  <span class="tag${isDefault ? "" : " tag-info"}">${isDefault ? "default" : "custom"}</span>
+                </div>
+              </div>
+              <div class="card-actions">
+                <button class="btn btn-danger btn-sm" data-remove-relay="${esc(url)}" type="button" ${disableRm}>Remove</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function saveRelaysList(payload, successMsg) {
+      try {
+        await apiPost("/api/local/relays", payload);
+        toast(successMsg);
+        await Promise.all([loadStatus(), loadCatalog()]);
+        probeAllRelays();
+      } catch (e) {
+        toast(`Relay update failed: ${e.message}`);
+      }
+    }
+
+    function suggestOllamaModelId(name) {
+      const clean = String(name || "").trim().replace(/:/g, "-");
+      if (!clean) return "ollama/model";
+      return clean.includes("/") ? clean : `ollama/${clean}`;
+    }
+
+    function openPublishModal(item) {
+      state.publishTarget = item;
+      document.getElementById("pub-model-id").value = suggestOllamaModelId(item.name);
+      renderPublishModal();
+      document.getElementById("publish-modal").classList.remove("hidden");
+    }
+
+    function renderPublishModal() {
+      const item = state.publishTarget;
+      if (!item) return;
+      const nk = (state.status && state.status.nkey) || { configured: false };
+      const relays = (state.status && state.status.relays) || [];
+      document.getElementById("pub-modal-title").textContent = `Publish & Seed — ${item.name}`;
+      document.getElementById("pub-modal-sub").textContent =
+        `${fmtBytes(item.totalSize)} · sha256:${(item.sha256 || "").slice(0, 12)} · zero-copy .gguf symlink`;
+      const nkeyText = document.getElementById("pub-nkey-text");
+      const genBtn = document.getElementById("pub-gen-nkey");
+      const confirmBtn = document.getElementById("pub-confirm");
+      if (nk.configured && nk.npub) {
+        nkeyText.textContent = nk.npub;
+        nkeyText.style.color = "var(--ow-primary)";
+        genBtn.classList.add("hidden");
+        confirmBtn.disabled = false;
+      } else {
+        nkeyText.textContent = "No nKey configured yet";
+        nkeyText.style.color = "var(--ow-warn)";
+        genBtn.classList.remove("hidden");
+        confirmBtn.disabled = true;
+      }
+      document.getElementById("pub-summary").textContent =
+        `Publishes a signed kind:2003 event to ${relays.length} relay${relays.length === 1 ? "" : "s"} and starts seeding immediately.`;
+    }
+
+    function renderNkeyCard() {
+      const nk = (state.status && state.status.nkey) || { configured: false, source: "none" };
+      const badge = document.getElementById("nkey-badge");
+      const npubBox = document.getElementById("nkey-npub-box");
+      const revealBox = document.getElementById("nkey-reveal-box");
+      const genBtn = document.getElementById("btn-nkey-generate");
+      const revBtn = document.getElementById("btn-nkey-reveal");
+      const clrBtn = document.getElementById("btn-nkey-clear");
+      const pathEl = document.getElementById("nkey-path");
+      if (pathEl && nk.path) pathEl.textContent = nk.path;
+      if (nk.configured && nk.npub) {
+        badge.className = "health health-immortal";
+        badge.textContent = nk.source === "env" ? "NF_NSEC ENV" : "CONFIGURED";
+        document.getElementById("nkey-npub").textContent = nk.npub;
+        npubBox.classList.remove("hidden");
+        revBtn.classList.remove("hidden");
+        revBtn.textContent = state.revealedNsec ? "Hide nsec" : "Reveal nsec";
+        genBtn.textContent = "Rotate Key";
+        if (nk.source === "file") {
+          clrBtn.classList.remove("hidden");
+        } else {
+          clrBtn.classList.add("hidden");
+        }
+      } else {
+        badge.className = "tag";
+        badge.textContent = "Not configured";
+        npubBox.classList.add("hidden");
+        revBtn.classList.add("hidden");
+        clrBtn.classList.add("hidden");
+        genBtn.textContent = "Generate New Key";
+      }
+      if (state.revealedNsec) {
+        document.getElementById("nkey-nsec-val").textContent = state.revealedNsec;
+        revealBox.classList.remove("hidden");
+      } else {
+        revealBox.classList.add("hidden");
+      }
+    }
+
+    function renderAutopilot() {
+      renderNkeyCard();
+      document.getElementById("slider-disk").value = state.diskGb;
+      document.getElementById("val-disk").textContent = `${state.diskGb} GB`;
+      document.getElementById("slider-upload").value = state.uploadMbps;
+      document.getElementById("val-upload").textContent = `${state.uploadMbps} MB/s`;
+      document.getElementById("sw-cross-seed").classList.toggle("on", state.includeCrossSeed);
+      document.getElementById("sw-autostart").classList.toggle("on", state.autoStart);
+      const usedBytes = (state.status && state.status.diskUsedBytes) || 0;
+      const capBytes = state.diskGb * 1024 * 1024 * 1024;
+      const filledBlocks = Math.min(20, Math.round((usedBytes / Math.max(1, capBytes)) * 20));
+      document.getElementById("disk-pixel-bar").innerHTML = pixelBarHtml(filledBlocks, 20, filledBlocks >= 18 ? "warn" : "ok", true, false);
+      if (state.status) {
+        document.getElementById("val-disk-used").textContent = `Used: ${fmtBytes(usedBytes)}`;
+        document.getElementById("val-disk-free").textContent = state.status.diskFreeBytes
+          ? `Free: ${fmtBytes(state.status.diskFreeBytes)}`
+          : "Free: —";
+      }
+    }
+
+    async function openSliceModal(modelId) {
+      state.sliceRepo = modelId;
+      state.sliceList = [];
+      const confirmBtn = document.getElementById("slice-confirm");
+      document.getElementById("slice-modal-title").textContent = `Pick 8 GiB Slice — ${modelId}`;
+      document.getElementById("slice-modal-sub").textContent = "Fetching manifest & slice layout from Nostr relays…";
+      document.getElementById("slice-grid").innerHTML = `<div style="grid-column:1 / -1;padding:12px 0;">${pixelBarHtml(10, 20, "info", true, true)}</div>`;
+      document.getElementById("slice-info").textContent = "Loading slices…";
+      confirmBtn.disabled = true;
+      document.getElementById("slice-modal").classList.remove("hidden");
+      try {
+        const data = await apiGet(`/api/local/slices?id=${encodeURIComponent(modelId)}`);
+        state.sliceList = data.slices || [];
+        state.sliceSelected = state.sliceList[0] ? state.sliceList[0].id : "s00";
+        document.getElementById("slice-modal-sub").textContent = `${state.sliceList.length} piece-aligned BEP-47/52 slices`;
+        confirmBtn.disabled = state.sliceList.length === 0;
+        renderSliceModal();
+      } catch (e) {
+        document.getElementById("slice-modal").classList.add("hidden");
+        confirmBtn.disabled = false;
+        toast(`Could not load slices: ${e.message}`);
+      }
+    }
+
+    function renderSliceModal() {
+      const grid = document.getElementById("slice-grid");
+      grid.innerHTML = state.sliceList.map(s => `
+        <button type="button" class="slice-btn ${s.id === state.sliceSelected ? "selected" : ""}" data-slice-id="${esc(s.id)}">
+          <div class="mono" style="font-weight:600;font-size:12px;">${esc(s.id)}</div>
+          <div class="mono" style="font-size:10px;color:var(--ow-ink-dim);">${fmtBytes(s.totalSize)}</div>
+        </button>
+      `).join("");
+      const sel = state.sliceList.find(s => s.id === state.sliceSelected);
+      document.getElementById("slice-info").textContent = sel
+        ? `Selected: ${sel.id} (${fmtBytes(sel.totalSize)} · ${sel.fileCount} files)`
+        : "Selected: s00";
+    }
+
+    function openDrawer(item) {
+      state.drawerItem = item;
+      const runner = (state.status && state.status.runner) || { running: false };
+      const isRunning = runner.running && runner.modelId === item.modelId;
+      const isGguf = item.isGguf || (item.formats || []).some(f => f.toLowerCase() === "gguf") || item.modelId.toLowerCase().includes("gguf");
+      document.getElementById("drawer-title").textContent = item.modelId.split("/")[1] || item.modelId;
+      document.getElementById("drawer-sub").textContent = item.modelId;
+      document.getElementById("drawer-body").innerHTML = `
+        ${isGguf ? `
+          <div class="kv-box" style="border-color:var(--ow-edge-strong);background:var(--ow-primary-tint);">
+            <div class="kv-label" style="color:var(--ow-primary);">Local GGUF Runtime (nf run)</div>
+            <div style="display:flex;gap:8px;margin-top:8px;">
+              <select id="drawer-rt" class="select-input" style="flex:1;">
+                <option value="auto" ${state.runtimeChoice === "auto" ? "selected" : ""}>auto (llama-server / ollama)</option>
+                <option value="llama-server" ${state.runtimeChoice === "llama-server" ? "selected" : ""}>llama-server</option>
+                <option value="ollama" ${state.runtimeChoice === "ollama" ? "selected" : ""}>ollama</option>
+                <option value="mlx-lm" ${state.runtimeChoice === "mlx-lm" ? "selected" : ""}>mlx-lm</option>
+              </select>
+              ${isRunning
+                ? `<button id="drawer-stop" type="button" class="btn btn-danger btn-sm">Stop</button>`
+                : `<button id="drawer-run" type="button" class="btn ow-btn-primary btn-sm">▷ Run</button>`
+              }
+            </div>
+            ${isRunning ? `
+              <div id="drawer-api-box" class="code-bar ow-copy-box" style="margin-top:8px;">
+                <code>${esc(runner.endpoint || "")}</code>
+                <button id="drawer-copy-api" type="button" class="btn ow-btn-secondary btn-sm">Copy</button>
+              </div>
+            ` : ""}
+          </div>
+        ` : ""}
+        ${item.path ? `
+          <div class="kv-box">
+            <div class="kv-label">Local Path</div>
+            <div class="kv-val">${esc(item.path)}</div>
+          </div>
+        ` : ""}
+        <details class="kv-box">
+          <summary>Advanced Protocol Details</summary>
+          <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+            <div><div class="kv-label">BEP-52 v1 Infohash (btih)</div><div class="kv-val">${esc(item.infoHash || "—")}</div></div>
+            <div><div class="kv-label">BEP-52 v2 Hash (btmh)</div><div class="kv-val">${esc(item.infoHashV2 || "—")}</div></div>
+            <div><div class="kv-label">Nostr kind:2003 Event</div><div class="kv-val">${esc(item.eventId || "—")}</div></div>
+          </div>
+        </details>
+      `;
+      document.getElementById("detail-drawer").classList.remove("hidden");
+      const rt = document.getElementById("drawer-rt");
+      if (rt) rt.addEventListener("change", e => { state.runtimeChoice = e.target.value; });
+      const runBtn = document.getElementById("drawer-run");
+      if (runBtn) runBtn.addEventListener("click", () => triggerRunGguf(item.modelId));
+      const stopBtn = document.getElementById("drawer-stop");
+      if (stopBtn) stopBtn.addEventListener("click", () => triggerStopGguf());
+      const copyApi = document.getElementById("drawer-copy-api");
+      if (copyApi) copyApi.addEventListener("click", () => copyText(runner.endpoint || "", "Copied local runtime URL", "drawer-api-box"));
+    }
+
+    async function triggerPull(modelId, slice) {
+      try {
+        await apiPost("/api/local/pull", { modelId, slice: slice || null });
+        toast(slice ? `Started pulling slice ${slice} of ${modelId}` : `Started downloading ${modelId}`);
+        switchTab("library");
+        await loadStatus();
+      } catch (e) { toast(`Pull failed: ${e.message}`); }
+    }
+
+    async function triggerRunGguf(modelId) {
+      try {
+        const res = await apiPost("/api/local/run", { modelId, runtime: state.runtimeChoice, port: 8080 });
+        toast(`Launched ${modelId} (${res.runtime} on :${res.port})`);
+        await loadStatus();
+        if (state.drawerItem && state.drawerItem.modelId === modelId) openDrawer(state.drawerItem);
+      } catch (e) { toast(`Run failed: ${e.message}`); }
+    }
+
+    async function triggerStopGguf() {
+      try {
+        await apiPost("/api/local/run/stop", {});
+        toast("Stopped local GGUF runtime");
+        await loadStatus();
+        if (state.drawerItem) openDrawer(state.drawerItem);
+      } catch (e) { toast(`Stop failed: ${e.message}`); }
+    }
+
+    function switchTab(tab) {
+      state.tab = tab;
+      try { sessionStorage.setItem("nf-ui-tab", tab); } catch (_) {}
+      document.querySelectorAll(".nav-item").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+      document.getElementById("view-library").classList.toggle("hidden", tab !== "library");
+      document.getElementById("view-discover").classList.toggle("hidden", tab !== "discover");
+      document.getElementById("view-relays").classList.toggle("hidden", tab !== "relays");
+      document.getElementById("view-autopilot").classList.toggle("hidden", tab !== "autopilot");
+      if (tab === "relays") {
+        renderRelays();
+        if (!state.relaysProbedOnce) probeAllRelays();
+      }
+    }
+
+    function applyTheme(theme, persist) {
+      const t = theme === "light" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", t);
+      const meta = document.getElementById("meta-color-scheme");
+      if (meta) meta.setAttribute("content", t);
+      if (persist) {
+        try { localStorage.setItem("nf-ui-theme", t); } catch (_) {}
+      }
+      const icon = document.getElementById("theme-icon");
+      const lbl = document.getElementById("theme-label");
+      if (lbl) lbl.textContent = t === "light" ? "Light" : "Dark";
+      if (icon) {
+        icon.innerHTML = t === "light"
+          ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>`
+          : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+      }
+    }
+    applyTheme(document.documentElement.getAttribute("data-theme") || "dark", false);
+    document.getElementById("btn-theme").addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+      applyTheme(cur === "light" ? "dark" : "light", true);
+    });
+    if (window.matchMedia) {
+      window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", e => {
+        try {
+          if (!localStorage.getItem("nf-ui-theme")) applyTheme(e.matches ? "light" : "dark", false);
+        } catch (_) {}
+      });
+    }
+
+    document.getElementById("brand-home").addEventListener("click", () => switchTab("library"));
+    document.getElementById("btn-rescue-endangered").addEventListener("click", () => {
+      state.discFilter = "endangered";
+      state.discLimit = 60;
+      document.querySelectorAll("[data-disc-filter]").forEach(x => x.classList.toggle("active", x.dataset.discFilter === "endangered"));
+      switchTab("discover");
+      renderDiscover();
+    });
+    document.querySelectorAll(".nav-item").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+    document.getElementById("btn-refresh").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-refresh");
+      btn.disabled = true;
+      btn.innerHTML = `<span class="dot dot-green ow-pulse"></span><span>Refreshing…</span>`;
+      try {
+        await loadCatalog(true);
+        await loadStatus();
+        toast("Refreshed");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Refresh";
+      }
+    });
+    document.getElementById("btn-tray").addEventListener("click", e => {
+      e.stopPropagation();
+      document.getElementById("tray-popover").classList.toggle("hidden");
+    });
+    document.getElementById("pop-close").addEventListener("click", () => document.getElementById("tray-popover").classList.add("hidden"));
+    document.getElementById("pop-copy-hf").addEventListener("click", () => copyText(document.getElementById("hf-cmd").textContent, "Copied HF_ENDPOINT"));
+    document.getElementById("btn-copy-hf").addEventListener("click", () => copyText(document.getElementById("hf-cmd").textContent, "Copied HF_ENDPOINT", "hf-copy-box"));
+    document.getElementById("btn-scan-local").addEventListener("click", runScan);
+    document.getElementById("btn-start-cross-seed").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-start-cross-seed");
+      try {
+        if (btn && btn.dataset.active === "1") {
+          await apiPost("/api/local/cross-seed/stop", {});
+          toast("Stopped cross-seed daemon");
+        } else {
+          await apiPost("/api/local/cross-seed", {});
+          toast("Started background cross-seeding for local caches");
+        }
+        await loadStatus();
+      } catch (e) { toast(`Cross-seed failed: ${e.message}`); }
+    });
+
+    document.getElementById("lib-filters").addEventListener("click", e => {
+      const b = e.target.closest("[data-lib-filter]");
+      if (!b) return;
+      state.libFilter = b.dataset.libFilter;
+      document.querySelectorAll("[data-lib-filter]").forEach(x => x.classList.toggle("active", x === b));
+      renderLibrary();
+    });
+
+    document.getElementById("library-list").addEventListener("click", async e => {
+      const stopCs = e.target.closest("[data-stop-cross-seed]");
+      if (stopCs) {
+        try {
+          await apiPost("/api/local/cross-seed/stop", {});
+          toast("Stopped cross-seed daemon");
+          await loadStatus();
+        } catch (err) { toast(`Stop failed: ${err.message}`); }
+        return;
+      }
+      const dismissJob = e.target.closest("[data-dismiss-job]");
+      if (dismissJob) {
+        try {
+          await apiPost("/api/local/jobs/dismiss", { id: Number(dismissJob.dataset.dismissJob) });
+          await loadStatus();
+        } catch (err) { toast(`Dismiss failed: ${err.message}`); }
+        return;
+      }
+      const runB = e.target.closest("[data-run-gguf]");
+      if (runB) return triggerRunGguf(runB.dataset.runGguf);
+      const stopB = e.target.closest("[data-stop-run]");
+      if (stopB) return triggerStopGguf();
+      const openB = e.target.closest("[data-open-local]");
+      if (openB && state.status) {
+        const item = (state.status.localModels || []).find(m => m.modelId === openB.dataset.openLocal);
+        if (item) openDrawer(item);
+      }
+    });
+
+    document.getElementById("discover-search").addEventListener("input", e => { state.search = e.target.value; state.discLimit = 60; renderDiscover(); });
+    document.getElementById("disc-filters").addEventListener("click", e => {
+      const b = e.target.closest("[data-disc-filter]");
+      if (!b) return;
+      state.discFilter = b.dataset.discFilter;
+      state.discLimit = 60;
+      document.querySelectorAll("[data-disc-filter]").forEach(x => x.classList.toggle("active", x === b));
+      renderDiscover();
+    });
+    document.getElementById("discover-list").addEventListener("click", e => {
+      const moreB = e.target.closest("#btn-load-more");
+      if (moreB) {
+        state.discLimit += 60;
+        renderDiscover();
+        return;
+      }
+      const pullB = e.target.closest("[data-pull-full]");
+      if (pullB) return triggerPull(pullB.dataset.pullFull, null);
+      const sliceB = e.target.closest("[data-pick-slices]");
+      if (sliceB) return openSliceModal(sliceB.dataset.pickSlices);
+      const runB = e.target.closest("[data-run-gguf]");
+      if (runB) return triggerRunGguf(runB.dataset.runGguf);
+      const openB = e.target.closest("[data-open-cat]");
+      if (openB) {
+        const item = state.catalog.find(m => m.modelId === openB.dataset.openCat);
+        if (item) openDrawer(item);
+      }
+    });
+
+    document.getElementById("slice-close").addEventListener("click", () => document.getElementById("slice-modal").classList.add("hidden"));
+    document.getElementById("slice-grid").addEventListener("click", e => {
+      const b = e.target.closest("[data-slice-id]");
+      if (!b) return;
+      state.sliceSelected = b.dataset.sliceId;
+      renderSliceModal();
+    });
+    document.getElementById("slice-confirm").addEventListener("click", () => {
+      document.getElementById("slice-modal").classList.add("hidden");
+      if (state.sliceRepo) triggerPull(state.sliceRepo, state.sliceSelected);
+    });
+
+    document.getElementById("drawer-close").addEventListener("click", () => document.getElementById("detail-drawer").classList.add("hidden"));
+
+    document.getElementById("slider-disk").addEventListener("input", e => { state.diskGb = Number(e.target.value); state.configDirty = true; renderAutopilot(); });
+    document.getElementById("slider-upload").addEventListener("input", e => { state.uploadMbps = Number(e.target.value); state.configDirty = true; renderAutopilot(); });
+    document.getElementById("sw-cross-seed").addEventListener("click", () => { state.includeCrossSeed = !state.includeCrossSeed; state.configDirty = true; renderAutopilot(); });
+    document.getElementById("sw-autostart").addEventListener("click", () => { state.autoStart = !state.autoStart; state.configDirty = true; renderAutopilot(); });
+
+    document.getElementById("btn-save-pledge").addEventListener("click", async () => {
+      try {
+        await apiPost("/api/local/pledge", {
+          diskBudgetBytes: state.diskGb * 1024 * 1024 * 1024,
+          uploadLimitBytes: state.uploadMbps * 1024 * 1024,
+          includeCrossSeed: state.includeCrossSeed,
+          autoStart: state.autoStart
+        });
+        state.configDirty = false;
+        toast("Saved autopilot settings to seeder.json");
+        await loadStatus();
+      } catch (e) { toast(`Save failed: ${e.message}`); }
+    });
+
+    document.getElementById("relay-add-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      const input = document.getElementById("relay-input");
+      const raw = (input.value || "").trim();
+      if (!raw) return;
+      if (!/^wss?:\/\//i.test(raw)) {
+        toast("Relay URL must start with wss:// or ws://");
+        return;
+      }
+      const cur = (state.status && state.status.relays) || [];
+      if (cur.some(r => r.toLowerCase() === raw.toLowerCase())) {
+        toast("Relay is already configured");
+        return;
+      }
+      input.value = "";
+      await saveRelaysList({ relays: [...cur, raw] }, `Added relay ${raw}`);
+    });
+
+    document.getElementById("relays-list").addEventListener("click", async e => {
+      const rm = e.target.closest("[data-remove-relay]");
+      if (!rm || rm.disabled) return;
+      const target = rm.dataset.removeRelay;
+      const cur = (state.status && state.status.relays) || [];
+      const next = cur.filter(r => r !== target);
+      if (next.length === 0) {
+        toast("At least one relay is required");
+        return;
+      }
+      await saveRelaysList({ relays: next }, `Removed relay ${target}`);
+    });
+
+    document.getElementById("btn-reset-relays").addEventListener("click", async () => {
+      await saveRelaysList({ reset: true }, "Reset relays to defaults");
+    });
+
+    document.getElementById("btn-probe-relays").addEventListener("click", () => {
+      probeAllRelays();
+    });
+
+    document.getElementById("scan-results").addEventListener("click", e => {
+      const pubBtn = e.target.closest("[data-publish-ollama]");
+      if (!pubBtn) return;
+      const sha = pubBtn.dataset.publishOllama;
+      const list = (state.scan && state.scan.ollamaModels) || [];
+      const item = list.find(m => m.sha256 === sha);
+      if (item) openPublishModal(item);
+    });
+
+    document.getElementById("pub-close").addEventListener("click", () => {
+      document.getElementById("publish-modal").classList.add("hidden");
+    });
+
+    document.getElementById("pub-gen-nkey").addEventListener("click", async () => {
+      try {
+        const res = await apiPost("/api/local/nkey/generate", {});
+        state.revealedNsec = res.nsec || null;
+        toast("Generated local nKey — back up your nsec in Autopilot");
+        await loadStatus();
+        renderPublishModal();
+      } catch (err) {
+        toast(`Key generation failed: ${err.message}`);
+      }
+    });
+
+    document.getElementById("pub-confirm").addEventListener("click", async () => {
+      if (!state.publishTarget) return;
+      const modelId = (document.getElementById("pub-model-id").value || "").trim();
+      if (!modelId) {
+        toast("Model ID is required");
+        return;
+      }
+      const btn = document.getElementById("pub-confirm");
+      btn.disabled = true;
+      btn.textContent = "Starting…";
+      try {
+        await apiPost("/api/local/publish-ollama", {
+          name: state.publishTarget.name,
+          modelId,
+          sha256: state.publishTarget.sha256
+        });
+        document.getElementById("publish-modal").classList.add("hidden");
+        toast(`Publishing & seeding ${modelId}`);
+        switchTab("library");
+        await loadStatus();
+      } catch (err) {
+        toast(`Publish failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Publish & Seed";
+      }
+    });
+
+    document.getElementById("btn-nkey-generate").addEventListener("click", async () => {
+      try {
+        const res = await apiPost("/api/local/nkey/generate", {});
+        state.revealedNsec = res.nsec || null;
+        toast("Generated new nKey — copy & back up your nsec");
+        await loadStatus();
+      } catch (err) {
+        toast(`Key generation failed: ${err.message}`);
+      }
+    });
+
+    document.getElementById("btn-nkey-reveal").addEventListener("click", async () => {
+      if (state.revealedNsec) {
+        state.revealedNsec = null;
+        renderNkeyCard();
+        return;
+      }
+      try {
+        const res = await apiPost("/api/local/nkey/export", {});
+        state.revealedNsec = res.nsec || null;
+        renderNkeyCard();
+      } catch (err) {
+        toast(`Reveal failed: ${err.message}`);
+      }
+    });
+
+    document.getElementById("btn-copy-npub").addEventListener("click", () => {
+      const npub = (state.status && state.status.nkey && state.status.nkey.npub) || "";
+      if (npub) copyText(npub, "Copied npub", "nkey-npub-box");
+    });
+
+    document.getElementById("btn-copy-nsec").addEventListener("click", () => {
+      if (state.revealedNsec) copyText(state.revealedNsec, "Copied nsec (keep secret!)", "nkey-reveal-box");
+    });
+
+    document.getElementById("btn-nkey-clear").addEventListener("click", async () => {
+      try {
+        await apiPost("/api/local/nkey/clear", {});
+        state.revealedNsec = null;
+        toast("Removed local nKey");
+        await loadStatus();
+      } catch (err) {
+        toast(`Remove failed: ${err.message}`);
+      }
+    });
+
+    document.getElementById("nkey-import-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      const input = document.getElementById("nkey-import-input");
+      const raw = (input.value || "").trim();
+      if (!raw) return;
+      try {
+        await apiPost("/api/local/nkey/import", { nsec: raw });
+        input.value = "";
+        state.revealedNsec = null;
+        toast("Imported nKey to ~/.config/nostrface/nkey");
+        await loadStatus();
+      } catch (err) {
+        toast(`Import failed: ${err.message}`);
+      }
+    });
+
+    try {
+      const savedTab = sessionStorage.getItem("nf-ui-tab");
+      if (savedTab && ["library", "discover", "relays", "autopilot"].includes(savedTab)) {
+        switchTab(savedTab);
+      }
+    } catch (_) {}
+    let lastInteractionAt = Date.now();
+    let pollTimer = null;
+    let wasPaused = false;
+    function nextPollDelayMs() {
+      if (document.visibilityState === "hidden") return null;
+      const idleMs = Date.now() - lastInteractionAt;
+      if (idleMs >= 60000) return 30000;
+      const jobs = (state.status && state.status.jobs) || [];
+      const hasActive = jobs.some(j => j.status === "running" || j.status === "downloading" || j.status === "scanning" || j.status === "seeding");
+      return hasActive ? 4000 : 12000;
+    }
+    function schedulePoll() {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      const delay = nextPollDelayMs();
+      if (delay === null) { wasPaused = true; return; }
+      pollTimer = setTimeout(async () => {
+        if (document.visibilityState !== "hidden") await loadStatus();
+        schedulePoll();
+      }, delay);
+    }
+    function wakePoll(immediate) {
+      const now = Date.now();
+      const stale = now - lastInteractionAt >= 60000;
+      lastInteractionAt = now;
+      if (document.visibilityState === "hidden") return;
+      if (immediate || wasPaused || stale) {
+        wasPaused = false;
+        loadStatus().finally(schedulePoll);
+      }
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        wasPaused = true;
+      } else {
+        wakePoll(true);
+      }
+    });
+    window.addEventListener("focus", () => wakePoll(true));
+    window.addEventListener("pointerdown", () => wakePoll(false), { passive: true });
+    window.addEventListener("keydown", () => wakePoll(false), { passive: true });
+    let lastMoveAt = 0;
+    window.addEventListener("pointermove", () => {
+      const now = Date.now();
+      if (now - lastMoveAt > 5000) { lastMoveAt = now; wakePoll(false); }
+    }, { passive: true });
+
+    loadCatalog().finally(() => loadStatus().finally(schedulePoll));
+  </script>
+</body>
+</html>

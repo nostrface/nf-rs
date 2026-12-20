@@ -9,9 +9,9 @@ fn polymod(values: &[u8]) -> u32 {
     for v in values {
         let top = chk >> 25;
         chk = ((chk & 0x01ff_ffff) << 5) ^ u32::from(*v);
-        for i in 0..5 {
+        for (i, &g) in GEN.iter().enumerate() {
             if (top >> i) & 1 != 0 {
-                chk ^= GEN[i];
+                chk ^= g;
             }
         }
     }
@@ -76,26 +76,113 @@ pub fn decode_bech32(s: &str) -> Result<(String, Vec<u8>), String> {
     Ok((hrp.to_string(), out))
 }
 
-/// decodeSecretKey (apps/cli/src/nsec.ts): nsec1... bech32 or 64-char hex.
+/// decodeSecretKey (apps/cli/src/nsec.ts): nsec1... bech32 or 64-char hex,
+/// validated as a non-zero secp256k1 scalar (`1 <= k < n`).
 pub fn decode_secret_key(input: &str) -> Result<[u8; 32], String> {
     let trimmed = input.trim();
-    if let Some(rest) = trimmed.strip_prefix("nsec1") {
+    let out = if let Some(rest) = trimmed.strip_prefix("nsec1") {
         let _ = rest;
-        let (hrp, bytes) = decode_bech32(trimmed).map_err(|_| "decodeSecretKey: not an nsec value".to_string())?;
+        let (hrp, bytes) = decode_bech32(trimmed)
+            .map_err(|_| "decodeSecretKey: not an nsec value".to_string())?;
         if hrp != "nsec" || bytes.len() != 32 {
             return Err("decodeSecretKey: not an nsec value".into());
         }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&bytes);
-        return Ok(out);
-    }
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let mut out = [0u8; 32];
+        let mut buf = [0u8; 32];
+        buf.copy_from_slice(&bytes);
+        buf
+    } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut buf = [0u8; 32];
         for i in 0..32 {
-            out[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+            buf[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
                 .map_err(|_| "decodeSecretKey: not an nsec value".to_string())?;
         }
-        return Ok(out);
+        buf
+    } else {
+        return Err("decodeSecretKey: expected nsec1... or 64-char hex secret key".into());
+    };
+    if !nf_core::event::is_valid_secret_key(&out) {
+        return Err("decodeSecretKey: secret key is out of secp256k1 scalar range".into());
     }
-    Err("decodeSecretKey: expected nsec1... or 64-char hex secret key".into())
+    Ok(out)
+}
+
+/// Encode a bech32 string from (hrp, 8-bit payload) per BIP-173.
+pub fn encode_bech32(hrp: &str, data: &[u8]) -> Result<String, String> {
+    let hrp_lower = hrp.to_ascii_lowercase();
+    if hrp_lower.is_empty() {
+        return Err("bech32 hrp cannot be empty".into());
+    }
+    let mut five_bit: Vec<u8> = Vec::with_capacity((data.len() * 8).div_ceil(5));
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in data {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            five_bit.push(((acc >> bits) & 31) as u8);
+        }
+    }
+    if bits > 0 {
+        five_bit.push(((acc << (5 - bits)) & 31) as u8);
+    }
+    let mut chk_input = hrp_expand(&hrp_lower);
+    chk_input.extend_from_slice(&five_bit);
+    chk_input.extend_from_slice(&[0u8; 6]);
+    let pm = polymod(&chk_input) ^ 1;
+    let mut out = String::with_capacity(hrp_lower.len() + 1 + five_bit.len() + 6);
+    out.push_str(&hrp_lower);
+    out.push('1');
+    for v in five_bit {
+        out.push(CHARSET[v as usize] as char);
+    }
+    for i in 0..6 {
+        let idx = ((pm >> (5 * (5 - i))) & 31) as usize;
+        out.push(CHARSET[idx] as char);
+    }
+    Ok(out)
+}
+
+pub fn encode_nsec(secret: &[u8; 32]) -> String {
+    encode_bech32("nsec", secret).expect("32-byte nsec always encodes")
+}
+
+pub fn encode_npub(pubkey_hex: &str) -> Result<String, String> {
+    let bytes = hex::decode(pubkey_hex.trim()).map_err(|e| format!("invalid pubkey hex: {e}"))?;
+    if bytes.len() != 32 {
+        return Err("pubkey must be 32 bytes".into());
+    }
+    encode_bech32("npub", &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nsec_and_npub_bech32_roundtrip() {
+        let secret = [0x11u8; 32];
+        let nsec = encode_nsec(&secret);
+        assert!(nsec.starts_with("nsec1"));
+        assert_eq!(decode_secret_key(&nsec).unwrap(), secret);
+
+        let pubkey_hex = nf_core::event::pubkey_from_secret(&secret);
+        let npub = encode_npub(&pubkey_hex).unwrap();
+        assert!(npub.starts_with("npub1"));
+        let (hrp, raw) = decode_bech32(&npub).unwrap();
+        assert_eq!(hrp, "npub");
+        assert_eq!(hex::encode(raw), pubkey_hex);
+    }
+
+    #[test]
+    fn rejects_invalid_secp256k1_scalars_and_generates_csprng_key() {
+        assert!(decode_secret_key(&"00".repeat(32)).is_err());
+        assert!(decode_secret_key(&"ff".repeat(32)).is_err());
+        let bad_nsec = encode_nsec(&[0u8; 32]);
+        assert!(decode_secret_key(&bad_nsec).is_err());
+
+        let fresh = nf_core::event::generate_secret_key().unwrap();
+        let nsec = encode_nsec(&fresh);
+        assert_eq!(decode_secret_key(&nsec).unwrap(), fresh);
+    }
 }

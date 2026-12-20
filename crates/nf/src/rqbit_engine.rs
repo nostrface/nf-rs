@@ -154,6 +154,62 @@ pub fn build_exact_files_regex(files: &[String]) -> Option<String> {
     Some(format!("^(?:{})$", parts.join("|")))
 }
 
+fn build_session_opts(opts: &RqbitEngineOptions, listen_port: Option<u16>) -> SessionOptions {
+    let listen_addr: SocketAddr = if opts.loopback_only {
+        (Ipv4Addr::LOCALHOST, listen_port.unwrap_or(0)).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, listen_port.unwrap_or(0)).into()
+    };
+
+    let listen_mode = if opts.loopback_only {
+        ListenerMode::TcpOnly
+    } else {
+        ListenerMode::TcpAndUtp
+    };
+
+    let dht = if opts.dht {
+        Some(DhtSessionConfig {
+            bootstrap_addrs: None,
+            port: listen_port,
+            persistence: None,
+        })
+    } else {
+        None
+    };
+
+    let peer_limit = opts.max_conns.or(Some(DEFAULT_MAX_CONNS));
+
+    SessionOptions {
+        dht,
+        disable_trackers: opts.disable_trackers,
+        fastresume: false,
+        persistence: None,
+        listen: Some(ListenerOptions {
+            mode: listen_mode,
+            listen_addr,
+            enable_upnp_port_forwarding: false,
+            ipv4_only: opts.loopback_only,
+            ..Default::default()
+        }),
+        connect: Some(ConnectionOptions::default()),
+        disable_local_service_discovery: opts.loopback_only,
+        ratelimits: LimitsConfig {
+            upload_bps: to_nonzero_u32(opts.upload_limit),
+            download_bps: to_nonzero_u32(opts.download_limit),
+        },
+        peer_limit,
+        ..Default::default()
+    }
+}
+
+fn is_addr_in_use_err(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("address already in use")
+        || lower.contains("os error 48")
+        || lower.contains("os error 98")
+        || lower.contains("eaddrinuse")
+}
+
 impl RqbitEngine {
     pub fn new(default_dir: PathBuf, opts: RqbitEngineOptions) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&default_dir);
@@ -163,55 +219,22 @@ impl RqbitEngine {
             .build()
             .map_err(|e| format!("librqbit runtime: {e}"))?;
 
-        let listen_addr: SocketAddr = if opts.loopback_only {
-            (Ipv4Addr::LOCALHOST, opts.listen_port.unwrap_or(0)).into()
-        } else {
-            (Ipv6Addr::UNSPECIFIED, opts.listen_port.unwrap_or(0)).into()
-        };
-
-        let listen_mode = if opts.loopback_only {
-            ListenerMode::TcpOnly
-        } else {
-            ListenerMode::TcpAndUtp
-        };
-
-        let dht = if opts.dht {
-            Some(DhtSessionConfig {
-                bootstrap_addrs: None,
-                port: opts.listen_port,
-                persistence: None,
-            })
-        } else {
-            None
-        };
-
         let peer_limit = opts.max_conns.or(Some(DEFAULT_MAX_CONNS));
+        let session_opts = build_session_opts(&opts, opts.listen_port);
 
-        let session_opts = SessionOptions {
-            dht,
-            disable_trackers: opts.disable_trackers,
-            fastresume: false,
-            persistence: None,
-            listen: Some(ListenerOptions {
-                mode: listen_mode,
-                listen_addr,
-                enable_upnp_port_forwarding: false,
-                ipv4_only: opts.loopback_only,
-                ..Default::default()
-            }),
-            connect: Some(ConnectionOptions::default()),
-            disable_local_service_discovery: opts.loopback_only,
-            ratelimits: LimitsConfig {
-                upload_bps: to_nonzero_u32(opts.upload_limit),
-                download_bps: to_nonzero_u32(opts.download_limit),
-            },
-            peer_limit,
-            ..Default::default()
+        let session = match rt.block_on(Session::new_with_opts(default_dir.clone(), session_opts)) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if opts.listen_port.is_some() && is_addr_in_use_err(&msg) {
+                    let fallback_opts = build_session_opts(&opts, None);
+                    rt.block_on(Session::new_with_opts(default_dir, fallback_opts))
+                        .map_err(|e2| format!("librqbit session: {e2:#}"))?
+                } else {
+                    return Err(format!("librqbit session: {msg}"));
+                }
+            }
         };
-
-        let session = rt
-            .block_on(Session::new_with_opts(default_dir, session_opts))
-            .map_err(|e| format!("librqbit session: {e:#}"))?;
 
         Ok(Self {
             rt,

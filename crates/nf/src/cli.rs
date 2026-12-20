@@ -574,6 +574,46 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             let host = flag(&args, "host").unwrap_or_else(|| "127.0.0.1".to_string());
             crate::torznab::run_torznab(&host, port as u16, &effective, json_mode, transport, out)
         }
+        "ui" => {
+            let port: i64 = flag(&args, "port")
+                .unwrap_or_else(|| crate::hf_proxy::DEFAULT_HF_PROXY_PORT.to_string())
+                .trim()
+                .parse()
+                .map_err(|_| "ui: --port must be an integer 0-65535".to_string())?;
+            if !(0..=65535).contains(&port) {
+                return Err("ui: --port must be an integer 0-65535".into());
+            }
+            let effective = crate::ui::resolve_ui_relays(&args);
+            let host = flag(&args, "host").unwrap_or_else(|| "127.0.0.1".to_string());
+            let cache_dir = flag(&args, "cache-dir")
+                .or_else(|| flag(&args, "dir"))
+                .map(std::path::PathBuf::from);
+            let upstream_base = flag(&args, "upstream")
+                .unwrap_or_else(|| crate::hf_proxy::DEFAULT_UPSTREAM.to_string());
+            let eng_opts = engine_options(&args)?;
+            let peer_timeout_ms = duration_flag(&args, "peer-timeout")?.unwrap_or(10_000);
+            let stall_timeout_ms = duration_flag(&args, "stall-timeout")?.unwrap_or(30_000);
+            crate::hf_proxy::run_hf_proxy_server(
+                crate::hf_proxy::HfProxyOptions {
+                    host,
+                    port: port as u16,
+                    relays: effective,
+                    cache_dir,
+                    authors: trusted_authors(&args),
+                    p2p: !has_flag(&args, "no-p2p"),
+                    peer_timeout_ms,
+                    stall_timeout_ms,
+                    upstream_fallback: !has_flag(&args, "no-upstream"),
+                    upstream_base,
+                    cache_ttl_ms: 30_000,
+                    ui_enabled: true,
+                    open_browser: !has_flag(&args, "no-open"),
+                    engine_options: eng_opts,
+                },
+                transport,
+                out,
+            )
+        }
         "serve" | "hf-proxy" => {
             let port: i64 = flag(&args, "port")
                 .unwrap_or_else(|| crate::hf_proxy::DEFAULT_HF_PROXY_PORT.to_string())
@@ -583,8 +623,13 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             if !(0..=65535).contains(&port) {
                 return Err("serve: --port must be an integer 0-65535".into());
             }
-            let relays = relay_list(&args);
-            let effective = if !relays.is_empty() { relays } else { env_relays() };
+            let ui_enabled = has_flag(&args, "ui");
+            let effective = if ui_enabled {
+                crate::ui::resolve_ui_relays(&args)
+            } else {
+                let relays = relay_list(&args);
+                if !relays.is_empty() { relays } else { env_relays() }
+            };
             if effective.is_empty() {
                 return Err("serve: --relay ws://a or --relays a,b is required".into());
             }
@@ -610,6 +655,8 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     upstream_fallback: !has_flag(&args, "no-upstream"),
                     upstream_base,
                     cache_ttl_ms: 30_000,
+                    ui_enabled,
+                    open_browser: false,
                     engine_options: eng_opts,
                 },
                 transport,

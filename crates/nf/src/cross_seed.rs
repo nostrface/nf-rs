@@ -1049,11 +1049,39 @@ impl CrossSeedSession {
         }
     }
 
+    pub fn seeding_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn results_snapshot(&self) -> Vec<Value> {
+        self.results.clone()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
     /// Phase 2: the watch/daemon rescan loop (cross-seed.ts:709-772) plus
     /// an immediate-rescan branch fed by `request_adoption`; emits the
     /// watch-adopted lines and the final {ok,seeded,swarms,uploaded,ms}
     /// line. No-op returning the launch's exit code on degraded session.
     pub fn watch_loop(&mut self, transport: &dyn RelayTransport, out: &mut dyn Write) -> Res<i32> {
+        let never_stop = std::sync::atomic::AtomicBool::new(false);
+        self.watch_loop_until(transport, out, &never_stop, |_, _| {})
+    }
+
+    /// Same as `watch_loop`, but exits cleanly when `stop` becomes true and
+    /// invokes `on_stats(seeding_count, total_uploaded_bytes)` periodically.
+    pub fn watch_loop_until<F>(
+        &mut self,
+        transport: &dyn RelayTransport,
+        out: &mut dyn Write,
+        stop: &std::sync::atomic::AtomicBool,
+        mut on_stats: F,
+    ) -> Res<i32>
+    where
+        F: FnMut(usize, u64),
+    {
         if self.done {
             return Ok(self.done_code);
         }
@@ -1068,8 +1096,17 @@ impl CrossSeedSession {
         let mut file_hash_cache = std::mem::take(&mut self.file_hash_cache);
         let mut failed_swarm_fingerprints = std::mem::take(&mut self.failed_swarm_fingerprints);
         let started = self.started;
+        let mut last_stats_tick = Instant::now() - Duration::from_secs(10);
 
         loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if last_stats_tick.elapsed() >= Duration::from_secs(2) {
+                let up: u64 = sessions.iter().map(|s| s.uploaded()).sum();
+                on_stats(sessions.len(), up);
+                last_stats_tick = Instant::now();
+            }
             let resscan_now = self.should_rescan_now();
             if let Some(policy) = &self.input.policy {
                 if let Some(t) = policy.time_ms {
