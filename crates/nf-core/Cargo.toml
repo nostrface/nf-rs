@@ -1,6 +1,6 @@
 [package]
 name = "nf-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "nostrface core protocol library — Rust parity of packages/core (NIP-35/social events, BEP-52 hybrid torrents, magnets, relay pool, HF prefill)"
 license = "MIT"
