@@ -39,6 +39,10 @@ pub const BOOLEAN_FLAGS: &[&str] = &[
     "no-startup",
     "no-cross-seed",
     "uninstall",
+    "no-upstream",
+    "ui",
+    "no-open",
+    "hf",
 ];
 
 pub fn parse_args(argv: &[String]) -> ParsedArgs {

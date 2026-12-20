@@ -5,6 +5,7 @@ pub mod cross_seed;
 pub mod download;
 pub mod dht;
 pub mod engine;
+pub mod hf_fallback;
 pub mod hf_import;
 pub mod hf_proxy;
 pub mod import;

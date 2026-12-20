@@ -447,20 +447,52 @@ pub fn run_seed(
     transport: &dyn RelayTransport,
     out: &mut dyn Write,
 ) -> Res<i32> {
-    let target_lower = input.model_id.trim().to_ascii_lowercase();
-    let by_oap = nf_core::oap::is_valid_oap_content_id(&target_lower);
-    let events = if by_oap {
-        let direct = query_model_events(transport, &input.relays, json!({"#i": [&target_lower]}), 30_000)?;
-        if !direct.iter().any(|e| e.oap_content_id.as_deref() == Some(target_lower.as_str())) {
-            query_model_events(transport, &input.relays, json!({"limit": 1000}), 30_000)?
-        } else {
-            direct
+    run_seed_with_args(input, None, transport, out)
+}
+
+pub fn run_seed_with_args(
+    input: &SeedInput,
+    args: Option<&crate::args::ParsedArgs>,
+    transport: &dyn RelayTransport,
+    out: &mut dyn Write,
+) -> Res<i32> {
+    let raw_lower = input.model_id.trim().to_ascii_lowercase();
+    let by_oap = nf_core::oap::is_valid_oap_content_id(&raw_lower);
+    let (clean_id, repo_type, _) = crate::hf_fallback::normalize_hf_target(&input.model_id, args);
+    let lookup_id = if !by_oap && !clean_id.is_empty() {
+        clean_id
+    } else {
+        input.model_id.clone()
+    };
+    let target_lower = lookup_id.trim().to_ascii_lowercase();
+    let want_publish = args.map(|a| crate::args::has_flag(a, "publish")).unwrap_or(false);
+
+    let events_res = if by_oap {
+        match query_model_events(transport, &input.relays, json!({"#i": [&target_lower]}), 30_000) {
+            Ok(direct) => {
+                if !direct
+                    .iter()
+                    .any(|e| e.oap_content_id.as_deref() == Some(target_lower.as_str()))
+                {
+                    query_model_events(transport, &input.relays, json!({"limit": 1000}), 30_000)
+                } else {
+                    Ok(direct)
+                }
+            }
+            Err(e) => Err(e),
         }
     } else {
-        query_model_events(transport, &input.relays, json!({"#d": [input.model_id]}), 30_000)?
+        query_model_events(transport, &input.relays, json!({"#d": [&lookup_id]}), 30_000)
     };
-    let mut best: Option<&nf_core::nip35::ParsedModelEvent> = None;
-    for ev in &events {
+
+    let events = match events_res {
+        Ok(evs) => evs,
+        Err(e) if !want_publish => return Err(e.into()),
+        Err(_) => Vec::new(),
+    };
+
+    let mut best: Option<nf_core::nip35::ParsedModelEvent> = None;
+    for ev in events {
         if by_oap {
             let matched = ev
                 .oap_content_id
@@ -470,7 +502,7 @@ pub fn run_seed(
             if !matched {
                 continue;
             }
-        } else if ev.model_id != input.model_id {
+        } else if ev.model_id != lookup_id {
             continue;
         }
         if let Some(rev) = input.revision.as_deref() {
@@ -478,20 +510,78 @@ pub fn run_seed(
                 continue;
             }
         }
-        if best.map(|b| ev.event.created_at > b.event.created_at).unwrap_or(true) {
+        if best
+            .as_ref()
+            .map(|b| ev.event.created_at > b.event.created_at)
+            .unwrap_or(true)
+        {
             best = Some(ev);
         }
     }
-    let Some(parsed) = best else {
-        write_json_pretty(
-            out,
-            &json!({
-                "ok": false,
-                "error": format!("no kind-2003 event found for {}", input.model_id),
-            }),
-        );
-        return Ok(1);
+
+    let parsed_owned = match best {
+        Some(ev) => ev,
+        None if want_publish => {
+            let abs_dir = std::fs::canonicalize(&input.dir)
+                .map_err(|e| format!("seed: cannot resolve {}: {e}", input.dir))?;
+            let hf_imp = if crate::hf_fallback::can_use_upstream(args, Some(transport)) {
+                crate::hf_fallback::fetch_hf_upstream_repo(
+                    &input.model_id,
+                    input.revision.as_deref(),
+                    false,
+                    args,
+                )
+                .ok()
+            } else {
+                None
+            }
+            .unwrap_or_else(|| nf_core::hf::HfImport {
+                model_id: lookup_id.clone(),
+                title: lookup_id.clone(),
+                repo_type,
+                revision: input.revision.clone(),
+                upstream: String::new(),
+                web_seed: None,
+                license: None,
+                architecture: None,
+                params: None,
+                files: Vec::new(),
+                formats: Vec::new(),
+                total_size: 0,
+                tags: Vec::new(),
+                gated: false,
+                source: "local".into(),
+            });
+            let no_default_trackers = args
+                .map(|a| crate::args::has_flag(a, "no-default-trackers"))
+                .unwrap_or(false);
+            let explicit_nsec = args.and_then(|a| crate::args::flag(a, "nsec"));
+            let (_, _, ev_opt, _) = crate::hf_fallback::pack_and_optionally_publish_hf_dir(
+                &abs_dir,
+                &hf_imp,
+                &input.relays,
+                &input.trackers,
+                no_default_trackers,
+                true,
+                explicit_nsec.as_deref(),
+                transport,
+            )?;
+            let ev = ev_opt.ok_or_else(|| "seed: failed to sign kind-2003 event".to_string())?;
+            nf_core::nip35::parse_model_event(&ev)
+                .ok_or_else(|| "seed: published event failed kind-2003 validation".to_string())?
+        }
+        None => {
+            write_json_pretty(
+                out,
+                &json!({
+                    "ok": false,
+                    "error": format!("no kind-2003 event found for {}", lookup_id),
+                }),
+            );
+            return Ok(1);
+        }
     };
+    let parsed = &parsed_owned;
 
     // v1 infohash gate (seed.ts:218-221)
     let ih = &parsed.info_hash_hex;

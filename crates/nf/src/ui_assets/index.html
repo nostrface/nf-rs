@@ -866,11 +866,11 @@
           <div class="section-head">
             <div>
               <h1 class="section-title">Discover Open Weights</h1>
-              <p class="section-sub">Full NostrFace catalog (edge stats.json + live Nostr relays).</p>
+              <p class="section-sub">Full NostrFace catalog + seamless Hugging Face fallback (auto-archives &amp; seeds unindexed pulls when nKey is set).</p>
             </div>
           </div>
           <div class="search-row">
-            <input id="discover-search" class="search-input" type="text" placeholder="Search models or datasets (e.g. DeepSeek, Qwen, Llama, GGUF)..." />
+            <input id="discover-search" class="search-input" type="text" placeholder="Search NostrFace or paste any Hugging Face org/repo or URL..." />
             <div class="filter-bar" id="disc-filters">
               <button class="chip active" data-disc-filter="all" type="button">All</button>
               <button class="chip" data-disc-filter="gguf" type="button">GGUF</button>
@@ -1092,7 +1092,11 @@
       relaysProbedOnce: false,
       relaysProbing: false,
       publishTarget: null,
-      revealedNsec: null
+      revealedNsec: null,
+      hfQuery: "",
+      hfLoading: false,
+      hfItems: [],
+      hfTimer: null
     };
 
     function fmtBytes(n) {
@@ -1546,7 +1550,8 @@
         `;
         return;
       }
-      const q = state.search.trim().toLowerCase();
+      const rawSearch = state.search.trim();
+      const q = rawSearch.toLowerCase();
       const filtered = state.catalog.filter(item => {
         const fmts = (item.formats || []).map(f => f.toLowerCase());
         if (state.discFilter === "gguf" && !fmts.includes("gguf") && !item.modelId.toLowerCase().includes("gguf")) return false;
@@ -1557,14 +1562,52 @@
         return true;
       });
 
-      if (filtered.length === 0) {
-        container.innerHTML = `<div class="empty-state">No matching models found in catalog.</div>`;
+      const hfMatches = (rawSearch && state.hfQuery === rawSearch ? state.hfItems : []).filter(item => {
+        const fmts = (item.formats || []).map(f => f.toLowerCase());
+        if (state.discFilter === "gguf" && !fmts.includes("gguf") && !item.modelId.toLowerCase().includes("gguf")) return false;
+        if (state.discFilter === "safetensors" && !fmts.includes("safetensors")) return false;
+        if (state.discFilter === "dataset" && item.type !== "dataset") return false;
+        return true;
+      });
+      const combined = filtered.concat(hfMatches);
+      const hasNkey = Boolean(state.status && state.status.nkey && state.status.nkey.configured);
+
+      if (combined.length === 0) {
+        if (state.hfLoading) {
+          container.innerHTML = `
+            <div class="card">
+              <div class="card-row">
+                <div class="card-main">
+                  <div class="card-title-row">
+                    <span class="dot dot-green ow-pulse"></span>
+                    <span class="card-title">Searching Hugging Face Hub for “${esc(rawSearch)}”…</span>
+                  </div>
+                  <div class="card-meta mono">Checking unarchived upstream models &amp; datasets</div>
+                </div>
+              </div>
+              ${pixelBarHtml(10, 20, "info", true, true)}
+            </div>
+          `;
+          return;
+        }
+        const searchHfBtn = rawSearch.length >= 2
+          ? `<div style="margin-top:10px;"><button id="btn-search-hf" type="button" class="btn ow-btn-secondary btn-sm">Search Hugging Face Hub</button></div>`
+          : "";
+        container.innerHTML = `<div class="empty-state">No matching models found in catalog.${searchHfBtn}</div>`;
         return;
       }
 
-      const visible = filtered.slice(0, state.discLimit);
+      const visible = combined.slice(0, state.discLimit);
       const cardsHtml = visible.map(m => {
+        const isUnarchived = m.source === "hf" || m.archived === false;
         const isGguf = (m.formats || []).some(f => f.toLowerCase() === "gguf") || m.modelId.toLowerCase().includes("gguf");
+        const statusBadge = isUnarchived
+          ? `<span class="tag tag-info">HF UPSTREAM · UNARCHIVED</span>`
+          : healthPill(m.seeders);
+        const pullLabel = isUnarchived
+          ? (hasNkey ? "Pull &amp; Archive" : "Download (HF)")
+          : "Download";
+        const sliceLabel = isUnarchived ? "8 GB Slice" : "Seed 8 GB Slice";
         return `
           <div class="card ow-bar-host">
             <div class="card-row">
@@ -1572,7 +1615,7 @@
                 <div class="card-title-row">
                   <button class="card-title" data-open-cat="${esc(m.modelId)}" type="button">${esc(m.modelId)}</button>
                   ${(m.formats || []).slice(0, 2).map(f => `<span class="tag">${esc(f)}</span>`).join("")}
-                  ${healthPill(m.seeders)}
+                  ${statusBadge}
                   ${(m.ipfsCids || []).length > 0 ? `<span class="tag">IPFS</span>` : ""}
                 </div>
                 <div class="card-meta">
@@ -1580,29 +1623,38 @@
                   <span>·</span>
                   <span>${m.fileCount || 0} files</span>
                   ${m.sliceCount > 1 ? `<span>·</span><span class="mono">${m.sliceCount} slices</span>` : ""}
+                  ${isUnarchived && m.revision ? `<span>·</span><span class="mono">rev ${esc(String(m.revision).slice(0, 8))}</span>` : ""}
                 </div>
               </div>
               <div class="card-actions">
                 ${isGguf ? `<button class="btn ow-btn-secondary btn-sm" data-run-gguf="${esc(m.modelId)}" type="button">▷ Run</button>` : ""}
-                ${m.sliceCount > 1 ? `<button class="btn ow-btn-secondary btn-sm" data-pick-slices="${esc(m.modelId)}" type="button">Seed 8 GB Slice</button>` : ""}
-                <button class="btn ow-btn-primary btn-sm" data-pull-full="${esc(m.modelId)}" type="button">Download</button>
+                ${m.sliceCount > 1 ? `<button class="btn ow-btn-secondary btn-sm" data-pick-slices="${esc(m.modelId)}" type="button">${sliceLabel}</button>` : ""}
+                <button class="btn ow-btn-primary btn-sm" data-pull-full="${esc(m.modelId)}" data-pull-dataset="${m.type === "dataset" ? "1" : "0"}" type="button">${pullLabel}</button>
               </div>
             </div>
           </div>
         `;
       }).join("");
 
-      const remaining = filtered.length - visible.length;
+      const remaining = combined.length - visible.length;
+      const moreHfHtml = rawSearch.length >= 2 && state.hfQuery !== rawSearch && !state.hfLoading ? `
+        <div class="status-row" style="padding:10px 4px 2px;">
+          <span class="mono" style="font-size:11.5px;color:var(--ow-ink-dim);">Not seeing a repo yet?</span>
+          <button id="btn-search-hf" type="button" class="btn ow-btn-secondary btn-sm">Search Hugging Face Hub for “${esc(rawSearch)}”</button>
+        </div>
+      ` : state.hfLoading ? `
+        <div class="mono" style="padding:8px 4px;font-size:11px;color:var(--ow-ink-dim);text-align:center;">Searching Hugging Face Hub…</div>
+      ` : "";
       const footerHtml = remaining > 0 ? `
         <div class="status-row" style="padding:10px 4px 2px;">
-          <span class="mono" style="font-size:11.5px;color:var(--ow-ink-dim);">Showing ${visible.length} of ${filtered.length}</span>
+          <span class="mono" style="font-size:11.5px;color:var(--ow-ink-dim);">Showing ${visible.length} of ${combined.length}</span>
           <button id="btn-load-more" type="button" class="btn ow-btn-secondary btn-sm">Load More (+${Math.min(60, remaining)})</button>
         </div>
-      ` : filtered.length > 60 ? `
-        <div class="mono" style="padding:8px 4px;font-size:11px;color:var(--ow-ink-faint);text-align:center;">Showing all ${filtered.length} matching models</div>
+      ` : combined.length > 60 ? `
+        <div class="mono" style="padding:8px 4px;font-size:11px;color:var(--ow-ink-faint);text-align:center;">Showing all ${combined.length} matching models</div>
       ` : "";
 
-      container.innerHTML = cardsHtml + footerHtml;
+      container.innerHTML = cardsHtml + footerHtml + moreHfHtml;
     }
 
     function probeRelayLatency(url, timeoutMs = 3000) {
@@ -1906,10 +1958,50 @@
       if (copyApi) copyApi.addEventListener("click", () => copyText(runner.endpoint || "", "Copied local runtime URL", "drawer-api-box"));
     }
 
-    async function triggerPull(modelId, slice) {
+    async function runHfSearch(rawQuery) {
+      const q = (rawQuery || state.search || "").trim();
+      if (q.length < 2) return;
+      state.hfLoading = true;
+      state.hfQuery = q;
+      renderDiscover();
       try {
-        await apiPost("/api/local/pull", { modelId, slice: slice || null });
-        toast(slice ? `Started pulling slice ${slice} of ${modelId}` : `Started downloading ${modelId}`);
+        const dsParam = state.discFilter === "dataset" ? "&dataset=1" : "";
+        const res = await apiGet(`/api/local/hf-search?q=${encodeURIComponent(q)}${dsParam}`);
+        if (state.search.trim() === q) {
+          state.hfItems = res.items || [];
+        }
+      } catch (_) {
+        if (state.search.trim() === q) state.hfItems = [];
+      } finally {
+        if (state.search.trim() === q) state.hfLoading = false;
+        renderDiscover();
+      }
+    }
+
+    function maybeAutoSearchHf() {
+      clearTimeout(state.hfTimer);
+      const q = state.search.trim();
+      if (q.length < 2) {
+        state.hfItems = [];
+        state.hfQuery = "";
+        state.hfLoading = false;
+        return;
+      }
+      const low = q.toLowerCase();
+      const localHits = state.catalog.some(m => m.modelId.toLowerCase().includes(low) || (m.title || "").toLowerCase().includes(low));
+      const looksExact = q.includes("/");
+      const exactLocal = looksExact && state.catalog.some(m => m.modelId.toLowerCase() === low);
+      if ((!localHits || (looksExact && !exactLocal)) && state.hfQuery !== q) {
+        state.hfTimer = setTimeout(() => runHfSearch(q), 350);
+      }
+    }
+
+    async function triggerPull(modelId, slice, isDataset) {
+      try {
+        const res = await apiPost("/api/local/pull", { modelId, slice: slice || null, dataset: Boolean(isDataset) });
+        toast(slice
+          ? `Started pulling slice ${slice} of ${modelId}`
+          : (res.autoArchive ? `Pulling ${modelId} (auto-archives & seeds if unindexed)` : `Started downloading ${modelId}`));
         switchTab("library");
         await loadStatus();
       } catch (e) { toast(`Pull failed: ${e.message}`); }
@@ -2058,16 +2150,28 @@
       }
     });
 
-    document.getElementById("discover-search").addEventListener("input", e => { state.search = e.target.value; state.discLimit = 60; renderDiscover(); });
+    document.getElementById("discover-search").addEventListener("input", e => {
+      state.search = e.target.value;
+      state.discLimit = 60;
+      maybeAutoSearchHf();
+      renderDiscover();
+    });
     document.getElementById("disc-filters").addEventListener("click", e => {
       const b = e.target.closest("[data-disc-filter]");
       if (!b) return;
       state.discFilter = b.dataset.discFilter;
       state.discLimit = 60;
+      state.hfQuery = "";
       document.querySelectorAll("[data-disc-filter]").forEach(x => x.classList.toggle("active", x === b));
+      maybeAutoSearchHf();
       renderDiscover();
     });
     document.getElementById("discover-list").addEventListener("click", e => {
+      const hfB = e.target.closest("#btn-search-hf");
+      if (hfB) {
+        runHfSearch(state.search);
+        return;
+      }
       const moreB = e.target.closest("#btn-load-more");
       if (moreB) {
         state.discLimit += 60;
@@ -2075,14 +2179,15 @@
         return;
       }
       const pullB = e.target.closest("[data-pull-full]");
-      if (pullB) return triggerPull(pullB.dataset.pullFull, null);
+      if (pullB) return triggerPull(pullB.dataset.pullFull, null, pullB.dataset.pullDataset === "1");
       const sliceB = e.target.closest("[data-pick-slices]");
       if (sliceB) return openSliceModal(sliceB.dataset.pickSlices);
       const runB = e.target.closest("[data-run-gguf]");
       if (runB) return triggerRunGguf(runB.dataset.runGguf);
       const openB = e.target.closest("[data-open-cat]");
       if (openB) {
-        const item = state.catalog.find(m => m.modelId === openB.dataset.openCat);
+        const item = state.catalog.find(m => m.modelId === openB.dataset.openCat)
+          || state.hfItems.find(m => m.modelId === openB.dataset.openCat);
         if (item) openDrawer(item);
       }
     });

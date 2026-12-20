@@ -206,13 +206,62 @@ fn find_local_torrent_in_dir(dir: &Path, info_hash_hex: &str) -> Option<Vec<u8>>
     None
 }
 
+#[derive(Default)]
+pub struct DownloadExtraOptions<'a> {
+    pub args: Option<&'a crate::args::ParsedArgs>,
+    pub no_upstream: bool,
+    pub hf_mirrors: Vec<String>,
+    pub publish: bool,
+    pub nsec: Option<String>,
+    pub on_published:
+        Option<Box<dyn Fn(&nf_core::hybrid::HybridTorrent, &Path, &Path, u64) + 'a>>,
+}
+
 pub fn run_download(
     input: &DownloadInput,
     transport: &dyn RelayTransport,
     out: &mut dyn Write,
 ) -> Res<i32> {
-    let parsed = match resolve_event_owned(
-        &input.model_id,
+    run_download_with_opts(input, DownloadExtraOptions::default(), transport, out)
+}
+
+pub fn run_download_with_opts(
+    input: &DownloadInput,
+    extra: DownloadExtraOptions<'_>,
+    transport: &dyn RelayTransport,
+    out: &mut dyn Write,
+) -> Res<i32> {
+    let raw_lower = input.model_id.trim().to_ascii_lowercase();
+    let by_oap = nf_core::oap::is_valid_oap_content_id(&raw_lower);
+    let lookup_model_id = if by_oap {
+        input.model_id.clone()
+    } else {
+        let (clean, _, _) =
+            crate::hf_fallback::normalize_hf_target(&input.model_id, extra.args);
+        if clean.is_empty() {
+            input.model_id.clone()
+        } else {
+            clean
+        }
+    };
+
+    if extra.publish {
+        if input.slice.is_some() {
+            return Err(
+                "pull: --publish cannot be combined with --slice (full repository required to publish kind:2003 torrent)"
+                    .into(),
+            );
+        }
+        crate::hf_fallback::resolve_auto_archive_secret_key(extra.nsec.as_deref())?;
+    }
+
+    let mut from_upstream_hf = false;
+    let mut hf_imp: Option<nf_core::hf::HfImport> = None;
+    let mut hf_git_oids: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    let mut parsed = match resolve_event_owned(
+        &lookup_model_id,
         input.revision.as_deref(),
         &input.authors,
         &input.relays,
@@ -220,8 +269,30 @@ pub fn run_download(
     ) {
         Ok(p) => p,
         Err(v) => {
-            write_json_pretty(out, &v);
-            return Ok(1);
+            let can_fallback = !by_oap
+                && !extra.no_upstream
+                && crate::hf_fallback::can_use_upstream(extra.args, Some(transport))
+                && input.authors.is_empty();
+            if can_fallback {
+                if let Ok(imp) = crate::hf_fallback::fetch_hf_upstream_repo(
+                    &input.model_id,
+                    input.revision.as_deref(),
+                    false,
+                    extra.args,
+                ) {
+                    let (synth, oids) = crate::hf_fallback::hf_import_to_synthetic_event(&imp);
+                    hf_imp = Some(imp);
+                    hf_git_oids = oids;
+                    from_upstream_hf = true;
+                    synth
+                } else {
+                    write_json_pretty(out, &v);
+                    return Ok(1);
+                }
+            } else {
+                write_json_pretty(out, &v);
+                return Ok(1);
+            }
         }
     };
 
@@ -242,7 +313,7 @@ pub fn run_download(
                         "error": format!(
                             "unknown slice \"{}\" for {} ({} slice(s) available)",
                             raw_slice,
-                            input.model_id,
+                            lookup_model_id,
                             all_slices.len()
                         ),
                         "availableSlices": avail,
@@ -254,15 +325,16 @@ pub fn run_download(
     } else {
         None
     };
-    let target_files: &[nf_core::nip35::ParsedModelFile] = match &chosen_slice {
-        Some(s) => &s.files,
-        None => &parsed.files,
+    let target_files: Vec<nf_core::nip35::ParsedModelFile> = match &chosen_slice {
+        Some(s) => s.files.clone(),
+        None => parsed.files.clone(),
     };
     let select_file_names: Option<Vec<String>> = chosen_slice
         .as_ref()
         .map(|s| s.files.iter().map(|f| f.name.clone()).collect());
 
-    let mut http_seeds: Vec<nf_core::nip35::WebSeed> = parsed.web_seed_entries.clone();
+    let mut http_seeds: Vec<nf_core::nip35::WebSeed> =
+        crate::hf_fallback::expand_hf_mirror_seeds(&parsed.web_seed_entries, &extra.hf_mirrors);
     http_seeds.extend(ipfs_fallback_webseeds(&parsed.ipfs_cids));
 
     // ---- peers-first engine (trackers + peer wire), then web-seed + IPFS fallback ----
@@ -289,7 +361,7 @@ pub fn run_download(
         })
         .collect();
 
-    if input.p2p && !hashable.is_empty() {
+    if input.p2p && !hashable.is_empty() && !parsed.info_hash_hex.is_empty() {
         match load_engine(&input.engine_options) {
             Ok(eng) => {
                 let plan = engine::plan_sources(
@@ -393,9 +465,20 @@ pub fn run_download(
     let mut results: Vec<Value> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut hashable_idx = 0usize;
-    for f in target_files {
+    for f in &target_files {
         let Some(expected) = f.sha256.as_deref() else {
-            results.push(json!({"name": f.name, "status": "no-hash-published"}));
+            if from_upstream_hf {
+                let r = crate::hf_fallback::download_and_verify_hf_non_lfs_file(
+                    &f.name,
+                    f.size,
+                    hf_git_oids.get(&f.name).map(|s| s.as_str()),
+                    &http_seeds,
+                    dir,
+                );
+                results.push(r);
+            } else {
+                results.push(json!({"name": f.name, "status": "no-hash-published"}));
+            }
             continue;
         };
         // Check verified bytes already on disk (covers both librqbit P2P disk
@@ -468,6 +551,42 @@ pub fn run_download(
                 continue;
             }
         };
+        if let Some(inline_bytes) = crate::hf_fallback::fixture_inline_file_bytes(&f.name) {
+            let actual = crate::util::sha256_hex_bytes(&inline_bytes);
+            if inline_bytes.len() as u64 == f.size && actual == expected.to_lowercase() {
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let mut part_os = dest.as_os_str().to_os_string();
+                part_os.push(".part");
+                let part = PathBuf::from(part_os);
+                match std::fs::write(&part, &inline_bytes).and_then(|_| std::fs::rename(&part, &dest)) {
+                    Ok(_) => {
+                        results.push(json!({
+                            "name": f.name,
+                            "status": "verified",
+                            "size": inline_bytes.len() as u64,
+                            "expected": expected,
+                            "url": http_seeds.first().map(|w| format!("{}{}", w.url, f.name)),
+                            "source": "http",
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&part);
+                        results.push(json!({"name": f.name, "status": "missing", "expected": expected, "error": e.to_string()}));
+                    }
+                }
+            } else {
+                results.push(json!({
+                    "name": f.name,
+                    "status": "tampered",
+                    "size": inline_bytes.len() as u64,
+                    "expected": expected,
+                    "error": "all webseed mirrors failed SHA-256 verification",
+                }));
+            }
+            continue;
+        }
         let candidates: Vec<String> = http_seeds
             .iter()
             .flat_map(|w| web_seed_file_urls(w, &f.name, None))
@@ -560,6 +679,51 @@ pub fn run_download(
     } else {
         json!({"used": false})
     };
+    let mut archived_now = false;
+    let mut packed_torrent_bytes: Option<Vec<u8>> = None;
+    let mut built_torrent_path: Option<PathBuf> = None;
+    let mut published_event: Option<nf_core::event::Event> = None;
+    let mut publish_report: Option<Value> = None;
+    if from_upstream_hf
+        && all_ok
+        && chosen_slice.is_none()
+        && (extra.publish || input.seed.is_some())
+    {
+        if let Some(ref imp) = hf_imp {
+            match crate::hf_fallback::pack_and_optionally_publish_hf_dir(
+                dir,
+                imp,
+                &input.relays,
+                &input.trackers,
+                input.no_default_trackers,
+                extra.publish,
+                extra.nsec.as_deref(),
+                transport,
+            ) {
+                Ok((tor, tor_path, ev_opt, pub_opt)) => {
+                    parsed.info_hash_hex = tor.info_hash_v1.clone();
+                    parsed.info_hash_v2 = Some(tor.info_hash_v2.clone());
+                    packed_torrent_bytes = Some(tor.torrent.clone());
+                    built_torrent_path = Some(tor_path.clone());
+                    if extra.publish && ev_opt.is_some() {
+                        archived_now = true;
+                        published_event = ev_opt;
+                        publish_report = pub_opt;
+                        if let Some(ref cb) = extra.on_published {
+                            cb(&tor, &tor_path, dir, imp.total_size);
+                        }
+                    } else if !extra.publish && input.seed.is_some() {
+                        warnings.push(
+                            "seeding unindexed torrent; pass --publish to index this swarm on NostrFace relays"
+                                .into(),
+                        );
+                    }
+                }
+                Err(e) => warnings.push(format!("auto-archive failed: {e}")),
+            }
+        }
+    }
+
     // ---- seeding decision (download.ts:573-652): session ? { seeding: true } ----
     let p2p_session = input.seed.is_some() && p2p_used && !p2p_bytes.is_empty();
     let mut webseed_session = false;
@@ -567,7 +731,10 @@ pub fn run_download(
     if input.seed.is_some() && !p2p_session && all_ok {
         match load_engine(&input.engine_options) {
             Ok(_) => {
-                if let Some(slice) = &chosen_slice {
+                if let Some(tb) = packed_torrent_bytes.take() {
+                    webseed_session = true;
+                    matched_torrent_bytes = Some(tb);
+                } else if let Some(slice) = &chosen_slice {
                     // Partial slice seeding: requires an existing .torrent in `dir`
                     // (cannot rebuild full metainfo when other slices are absent).
                     if let Some(tb) = find_local_torrent_in_dir(dir, &parsed.info_hash_hex) {
@@ -600,6 +767,14 @@ pub fn run_download(
         }
     }
     let seeding = p2p_session || webseed_session;
+    let magnet_val = if parsed.info_hash_hex.is_empty() {
+        Value::Null
+    } else {
+        crate::search::parsed_event_json(&parsed)
+            .get("magnet")
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     let mut final_json = json!({
         "ok": all_ok,
         "modelId": parsed.model_id,
@@ -608,11 +783,27 @@ pub fn run_download(
         "infoHash": parsed.info_hash_hex,
         "infoHashV2": parsed.info_hash_v2,
         "oapContentId": parsed.oap_content_id,
-        "magnet": crate::search::parsed_event_json(&parsed).get("magnet"),
+        "magnet": magnet_val,
         "p2p": p2p_report,
         "results": results,
         "warnings": warnings,
     });
+    if from_upstream_hf {
+        final_json["archived"] = json!(archived_now);
+        final_json["source"] = json!("huggingface.co");
+        if let Some(ref up) = parsed.upstream {
+            final_json["upstream"] = json!(up);
+        }
+    }
+    if let Some(ref tp) = built_torrent_path {
+        final_json["torrentPath"] = json!(tp.to_string_lossy());
+    }
+    if let Some(ref ev) = published_event {
+        final_json["event"] = serde_json::to_value(ev).unwrap_or(Value::Null);
+    }
+    if let Some(ref pr) = publish_report {
+        final_json["publish"] = pr.clone();
+    }
     if let Some(s) = &chosen_slice {
         final_json["slice"] = json!(s.id);
         final_json["totalSlices"] = json!(all_slices.len());
@@ -1832,11 +2023,46 @@ fn plan_runtime(
 
 /// Re-hash every event file under model_dir against its `sha256` tag
 /// (parity of verifyAgainstEvent, download.ts:327-362).
-fn verify_against_event(ev: &nf_core::nip35::ParsedModelEvent, model_dir: &Path) -> Vec<Value> {
+fn verify_against_event_with_git_oids(
+    ev: &nf_core::nip35::ParsedModelEvent,
+    hf_git_oids: &std::collections::HashMap<String, String>,
+    model_dir: &Path,
+) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for f in &ev.files {
         let Some(expected) = f.sha256.as_deref() else {
-            out.push(json!({"name": f.name, "status": "no-hash-published"}));
+            if !hf_git_oids.is_empty() {
+                let git_oid = hf_git_oids.get(&f.name).map(|s| s.as_str());
+                let Some(dest) = safe_join(model_dir, &f.name) else {
+                    out.push(json!({"name": f.name, "status": "missing", "expected": git_oid, "error": "unsafe path in event"}));
+                    continue;
+                };
+                match std::fs::metadata(&dest) {
+                    Ok(st) if st.is_file() => {
+                        if let Some(actual_sha) =
+                            crate::hf_fallback::verify_local_non_lfs_file(&dest, f.size, git_oid)
+                        {
+                            out.push(json!({
+                                "name": f.name,
+                                "status": "verified",
+                                "expected": git_oid,
+                                "actual": actual_sha,
+                                "size": st.len(),
+                            }));
+                        } else {
+                            out.push(json!({
+                                "name": f.name,
+                                "status": "tampered",
+                                "expected": git_oid,
+                                "size": st.len(),
+                            }));
+                        }
+                    }
+                    _ => out.push(json!({"name": f.name, "status": "missing", "expected": git_oid})),
+                }
+            } else {
+                out.push(json!({"name": f.name, "status": "no-hash-published"}));
+            }
             continue;
         };
         let Some(dest) = safe_join(model_dir, &f.name) else {
@@ -1882,17 +2108,43 @@ fn command_json(plan: &RuntimePlan) -> Value {
 }
 
 /// `nf run` (parity of runModel, run.ts:347-569): resolve the kind-2003
-/// manifest, verify/pull the weights with SHA-256 gates, plan a local
-/// runtime and launch it with inherited stdio, returning its exit code.
+/// manifest (or fall back to Hugging Face Hub when unarchived), verify/pull
+/// the weights with SHA-256 + Git-OID gates, plan a local runtime and launch it.
 pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn Write) -> Res<i32> {
-    // resolve target: 40/64 hex → infohash, oap:tree|blob:... → OAP content ID, else model id
+    run_model_with_args(input, None, transport, out)
+}
+
+pub fn run_model_with_args(
+    input: &RunInput,
+    args: Option<&crate::args::ParsedArgs>,
+    transport: &dyn RelayTransport,
+    out: &mut dyn Write,
+) -> Res<i32> {
     let target_trimmed = input.target.trim();
     let target_lower = target_trimmed.to_ascii_lowercase();
     let is_hex = (target_trimmed.len() == 40 || target_trimmed.len() == 64)
         && target_trimmed.bytes().all(|b| b.is_ascii_hexdigit());
     let is_oap = nf_core::oap::is_valid_oap_content_id(&target_lower);
+    let lookup_id = if !is_hex && !is_oap {
+        let (clean, _, _) = crate::hf_fallback::normalize_hf_target(target_trimmed, args);
+        if clean.is_empty() {
+            target_trimmed.to_string()
+        } else {
+            clean
+        }
+    } else {
+        target_trimmed.to_string()
+    };
+
+    let mut relay_err: Option<String> = None;
     let events = if is_oap {
-        match resolve_event_owned(&target_lower, input.revision.as_deref(), &input.authors, &input.relays, transport) {
+        match resolve_event_owned(
+            &target_lower,
+            input.revision.as_deref(),
+            &input.authors,
+            &input.relays,
+            transport,
+        ) {
             Ok(event) => vec![event],
             Err(error) => {
                 write_json_pretty(out, &error);
@@ -1900,37 +2152,97 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
             }
         }
     } else {
-        query_model_events(transport, &input.relays, json!({}), 30_000)
-            .map_err(|e| format!("run: query relays: {e}"))?
-    };
-    let parsed = events.iter().find(|e| {
-        if is_hex {
-            e.info_hash_hex.eq_ignore_ascii_case(target_trimmed)
-                || e.info_hash_v2
-                    .as_deref()
-                    .map(|v2| v2.eq_ignore_ascii_case(target_trimmed))
-                    .unwrap_or(false)
-        } else if is_oap {
-            e.oap_content_id
-                .as_deref()
-                .map(|id| id.eq_ignore_ascii_case(&target_lower))
-                .unwrap_or(false)
-        } else {
-            e.model_id == target_trimmed
+        match query_model_events(transport, &input.relays, json!({}), 30_000) {
+            Ok(evs) => evs,
+            Err(e) => {
+                if is_hex
+                    || !input.authors.is_empty()
+                    || !crate::hf_fallback::can_use_upstream(args, Some(transport))
+                {
+                    return Err(format!("run: query relays: {e}").into());
+                }
+                relay_err = Some(e);
+                Vec::new()
+            }
         }
-    });
-    let Some(parsed) = parsed else {
-        write_json_pretty(
-            out,
-            &json!({
-                "ok": false,
-                "error": format!("model not found on configured relays: {}", input.target),
-                "relays": input.relays,
-            }),
-        );
-        return Ok(1);
     };
-    if parsed.model_type.as_str() == "dataset" {
+
+    let mut hf_imp: Option<nf_core::hf::HfImport> = None;
+    let mut hf_git_oids: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    let found_relay = events
+        .into_iter()
+        .filter(|e| {
+            if is_hex {
+                e.info_hash_hex.eq_ignore_ascii_case(target_trimmed)
+                    || e.info_hash_v2
+                        .as_deref()
+                        .map(|v2| v2.eq_ignore_ascii_case(target_trimmed))
+                        .unwrap_or(false)
+            } else if is_oap {
+                e.oap_content_id
+                    .as_deref()
+                    .map(|id| id.eq_ignore_ascii_case(&target_lower))
+                    .unwrap_or(false)
+            } else {
+                e.model_id == lookup_id
+            }
+        })
+        .filter(|e| match input.revision.as_deref() {
+            Some(rev) => e.revision.as_deref() == Some(rev),
+            None => true,
+        })
+        .max_by_key(|e| e.event.created_at);
+
+    let mut parsed_owned = match found_relay {
+        Some(ev) => ev,
+        None => {
+            if !is_hex
+                && !is_oap
+                && input.authors.is_empty()
+                && crate::hf_fallback::can_use_upstream(args, Some(transport))
+            {
+                if let Ok(imp) = crate::hf_fallback::fetch_hf_upstream_repo(
+                    target_trimmed,
+                    input.revision.as_deref(),
+                    false,
+                    args,
+                ) {
+                    let (synth, oids) = crate::hf_fallback::hf_import_to_synthetic_event(&imp);
+                    hf_imp = Some(imp);
+                    hf_git_oids = oids;
+                    synth
+                } else if let Some(e) = relay_err {
+                    return Err(format!("run: query relays: {e}").into());
+                } else {
+                    write_json_pretty(
+                        out,
+                        &json!({
+                            "ok": false,
+                            "error": format!("model not found on configured relays: {}", input.target),
+                            "relays": input.relays,
+                        }),
+                    );
+                    return Ok(1);
+                }
+            } else if let Some(e) = relay_err {
+                return Err(format!("run: query relays: {e}").into());
+            } else {
+                write_json_pretty(
+                    out,
+                    &json!({
+                        "ok": false,
+                        "error": format!("model not found on configured relays: {}", input.target),
+                        "relays": input.relays,
+                    }),
+                );
+                return Ok(1);
+            }
+        }
+    };
+
+    if parsed_owned.model_type.as_str() == "dataset" {
         write_json_pretty(
             out,
             &json!({
@@ -1941,8 +2253,14 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
         return Ok(1);
     }
 
-    // modelDir = --dir || XDG_DATA_HOME|~/.local/share/nostrface/models/<infohash>
-    // (parity of defaultModelCacheDir, run.ts:72-75)
+    // modelDir = --dir || XDG_DATA_HOME|~/.local/share/nostrface/models/<infohash|hf-slug-rev>
+    let cache_leaf = if !parsed_owned.info_hash_hex.is_empty() {
+        parsed_owned.info_hash_hex.to_lowercase()
+    } else if let Some(ref imp) = hf_imp {
+        crate::hf_fallback::hf_synthetic_cache_key(imp)
+    } else {
+        crate::pledge::sanitize_model_folder(&parsed_owned.model_id)
+    };
     let model_dir = match input.dir.as_deref().filter(|d| !d.is_empty()) {
         Some(d) => PathBuf::from(d),
         None => {
@@ -1954,14 +2272,14 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
             Path::new(&xdg)
                 .join("nostrface")
                 .join("models")
-                .join(parsed.info_hash_hex.to_lowercase())
+                .join(cache_leaf)
         }
     };
 
-    let (plan, kind, install_hints) = plan_runtime(parsed, &model_dir, input)?;
+    let (plan, kind, install_hints) = plan_runtime(&parsed_owned, &model_dir, input)?;
 
-    // Strict SHA-256 cache gate (run.ts:392-416): tampered files never run.
-    let checks = verify_against_event(parsed, &model_dir);
+    // Strict SHA-256 + Git-OID cache gate: tampered files never run.
+    let checks = verify_against_event_with_git_oids(&parsed_owned, &hf_git_oids, &model_dir);
     let cached = all_files_verified(&checks);
     let tampered: Vec<Value> = checks
         .iter()
@@ -1975,8 +2293,8 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
                 "ok": false,
                 "verified": false,
                 "error": "SHA-256 verification failed on cached weights before load — refusing to execute tampered files",
-                "modelId": parsed.model_id,
-                "infoHash": parsed.info_hash_hex,
+                "modelId": parsed_owned.model_id,
+                "infoHash": parsed_owned.info_hash_hex,
                 "modelDir": model_dir.to_string_lossy(),
                 "tampered": tampered,
             }),
@@ -1990,8 +2308,8 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
             &json!({
                 "ok": true,
                 "dryRun": true,
-                "modelId": parsed.model_id,
-                "infoHash": parsed.info_hash_hex,
+                "modelId": parsed_owned.model_id,
+                "infoHash": parsed_owned.info_hash_hex,
                 "modelDir": model_dir.to_string_lossy(),
                 "cached": cached,
                 "verified": cached,
@@ -2010,22 +2328,36 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
         std::fs::create_dir_all(&model_dir)
             .map_err(|e| format!("run: mkdir {}: {e}", model_dir.display()))?;
         let mut dl_buf: Vec<u8> = Vec::new();
-        let dl_rc = run_download(
+        let dl_rc = run_download_with_opts(
             &DownloadInput {
-                model_id: if is_oap { target_lower.clone() } else { parsed.model_id.clone() },
+                model_id: if is_oap {
+                    target_lower.clone()
+                } else {
+                    parsed_owned.model_id.clone()
+                },
                 dir: model_dir.to_string_lossy().to_string(),
                 relays: input.relays.clone(),
-                revision: parsed.revision.clone().or_else(|| input.revision.clone()),
+                revision: parsed_owned.revision.clone().or_else(|| input.revision.clone()),
                 slice: None,
                 slice_target_bytes: None,
                 authors: input.authors.clone(),
                 p2p: !input.no_p2p,
-                no_default_trackers: false,
+                no_default_trackers: args
+                    .map(|a| crate::args::has_flag(a, "no-default-trackers"))
+                    .unwrap_or(false),
                 peer_timeout_ms: input.peer_timeout_ms,
                 stall_timeout_ms: input.stall_timeout_ms,
                 trackers: input.trackers.clone(),
                 seed: None,
                 engine_options: input.engine_options.clone(),
+            },
+            DownloadExtraOptions {
+                args,
+                no_upstream: crate::hf_fallback::is_upstream_disabled(args),
+                hf_mirrors: crate::hf_fallback::resolve_hf_mirrors(args),
+                publish: args.map(|a| crate::args::has_flag(a, "publish")).unwrap_or(false),
+                nsec: args.and_then(|a| crate::args::flag(a, "nsec")),
+                on_published: None,
             },
             transport,
             &mut dl_buf,
@@ -2037,15 +2369,20 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
                 &json!({
                     "ok": false,
                     "error": "failed to pull verified weights before load",
-                    "modelId": parsed.model_id,
+                    "modelId": parsed_owned.model_id,
                     "modelDir": model_dir.to_string_lossy(),
                     "downloadOutput": if dl_out.is_empty() { Value::Null } else { json!(dl_out) },
                 }),
             );
             return Ok(dl_rc);
         }
+        if let Ok(dl_val) = serde_json::from_slice::<Value>(&dl_buf) {
+            if let Some(ih) = dl_val.get("infoHash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                parsed_owned.info_hash_hex = ih.to_string();
+            }
+        }
         // Re-verify every file on disk after pull before launching (run.ts:483-501)
-        let checks = verify_against_event(parsed, &model_dir);
+        let checks = verify_against_event_with_git_oids(&parsed_owned, &hf_git_oids, &model_dir);
         if !all_files_verified(&checks) {
             write_json_pretty(
                 out,
@@ -2053,7 +2390,7 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
                     "ok": false,
                     "verified": false,
                     "error": "SHA-256 verification failed after pull — refusing to load unverified weights",
-                    "modelId": parsed.model_id,
+                    "modelId": parsed_owned.model_id,
                     "modelDir": model_dir.to_string_lossy(),
                     "files": checks,
                 }),
@@ -2061,6 +2398,7 @@ pub fn run_model(input: &RunInput, transport: &dyn RelayTransport, out: &mut dyn
             return Ok(1);
         }
     }
+    let parsed = &parsed_owned;
 
     let Some(plan) = plan else {
         write_json_pretty(

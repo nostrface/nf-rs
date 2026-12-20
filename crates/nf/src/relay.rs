@@ -18,6 +18,10 @@ pub trait RelayTransport {
     fn query(&self, relays: &[String], timeout_ms: u64, filter: &Value) -> Result<Vec<Event>, String>;
     /// Publish a signed event; resolves once every relay answered OK (or timeout).
     fn publish(&self, relays: &[String], timeout_ms: u64, event: &Event) -> Result<PublishJson, String>;
+    /// Whether live upstream Hugging Face calls are allowed by default (true for PoolTransport, false for offline mocks).
+    fn allows_live_upstream(&self) -> bool {
+        false
+    }
 }
 
 /// Default transport: real WebSocket relay pool via nf-core.
@@ -52,6 +56,10 @@ impl RelayTransport for PoolTransport {
         });
         pool.close();
         r
+    }
+
+    fn allows_live_upstream(&self) -> bool {
+        true
     }
 }
 

@@ -1104,8 +1104,124 @@ pub fn try_handle_ui_request(
             write_json(stream, 200, &payload, head_only)?;
             Ok(true)
         }
+        ("GET" | "HEAD", "/api/local/hf-search") => {
+            let raw_q = query_param(query, "q")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if raw_q.is_empty() {
+                write_json(
+                    stream,
+                    200,
+                    &json!({"ok": true, "count": 0, "items": []}),
+                    head_only,
+                )?;
+                return Ok(true);
+            }
+            let parsed_args = if query_param(query, "dataset").as_deref() == Some("1") {
+                Some(crate::args::parse_args(&["--dataset".to_string()]))
+            } else {
+                None
+            };
+            let (clean_id, repo_type, _) =
+                crate::hf_fallback::normalize_hf_target(&raw_q, parsed_args.as_ref());
+            let q = if raw_q.starts_with("http://")
+                || raw_q.starts_with("https://")
+                || raw_q.starts_with("datasets/")
+                || raw_q.starts_with("models/")
+            {
+                clean_id.as_str()
+            } else {
+                raw_q.as_str()
+            };
+
+            let cached_events = get_cached_events();
+            let local_catalog = ui.merged_catalog_items(&cached_events, true, false);
+            let mut seen: std::collections::HashSet<String> = local_catalog
+                .iter()
+                .filter_map(|it| {
+                    it.get("modelId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_ascii_lowercase())
+                })
+                .collect();
+
+            let to_ui_item = |imp: &nf_core::hf::HfImport| -> Value {
+                let est_slices = if imp.total_size > 0 {
+                    imp.total_size.div_ceil(SLICE_TARGET_BYTES).max(1)
+                } else {
+                    1
+                };
+                let web_seeds = if imp.web_seed.as_ref().map(|s| !s.is_empty()).unwrap_or(false) {
+                    1
+                } else {
+                    0
+                };
+                json!({
+                    "modelId": imp.model_id,
+                    "title": imp.title,
+                    "type": imp.repo_type.as_str(),
+                    "totalSize": imp.total_size,
+                    "fileCount": imp.files.len(),
+                    "sliceCount": est_slices,
+                    "formats": imp.formats,
+                    "seeders": 0,
+                    "leechers": 0,
+                    "webSeeds": web_seeds,
+                    "infoHash": "",
+                    "infoHashV2": Value::Null,
+                    "ipfsCids": [],
+                    "eventId": "",
+                    "revision": imp.revision,
+                    "upstream": imp.upstream,
+                    "createdAt": 0,
+                    "archived": false,
+                    "source": "hf",
+                })
+            };
+
+            let mut items: Vec<Value> = Vec::new();
+            if clean_id.contains('/')
+                && nf_core::hf::is_hf_repo_id(&clean_id)
+                && !seen.contains(&clean_id.to_ascii_lowercase())
+            {
+                if let Ok(imp) = crate::hf_fallback::fetch_hf_upstream_repo(
+                    &raw_q,
+                    None,
+                    true,
+                    parsed_args.as_ref(),
+                ) {
+                    seen.insert(imp.model_id.to_ascii_lowercase());
+                    items.push(to_ui_item(&imp));
+                }
+            }
+            let mut warning: Option<String> = None;
+            match crate::hf_fallback::search_hf_upstream_repos(
+                q,
+                repo_type,
+                15,
+                parsed_args.as_ref(),
+            ) {
+                Ok(hits) => {
+                    for imp in hits {
+                        if seen.insert(imp.model_id.to_ascii_lowercase()) {
+                            items.push(to_ui_item(&imp));
+                        }
+                    }
+                }
+                Err(e) if items.is_empty() => {
+                    warning = Some(e);
+                }
+                Err(_) => {}
+            }
+            let mut payload = json!({"ok": true, "count": items.len(), "items": items});
+            if let Some(w) = warning {
+                payload["warning"] = json!(w);
+            }
+            write_json(stream, 200, &payload, head_only)?;
+            Ok(true)
+        }
         ("GET" | "HEAD", "/api/local/slices") => {
-            let Some(model_id) = query_param(query, "id") else {
+            let Some(raw_id) = query_param(query, "id").filter(|s| !s.trim().is_empty()) else {
                 write_json(
                     stream,
                     400,
@@ -1114,12 +1230,19 @@ pub fn try_handle_ui_request(
                 )?;
                 return Ok(true);
             };
+            let (clean_id, _, _) = crate::hf_fallback::normalize_hf_target(&raw_id, None);
+            let model_id = if clean_id.is_empty() {
+                raw_id.clone()
+            } else {
+                clean_id
+            };
             let want = model_id.to_ascii_lowercase();
             let events = get_events().unwrap_or_default();
             let mut found = events
                 .into_iter()
                 .filter(|e| e.model_id.to_ascii_lowercase() == want)
                 .max_by_key(|e| e.event.created_at);
+            let mut from_hf = false;
             let relays = ui.current_relays();
             if found.is_none() && !relays.is_empty() {
                 if let Ok(direct) = crate::relay::query_model_events(
@@ -1134,11 +1257,20 @@ pub fn try_handle_ui_request(
                         .max_by_key(|e| e.event.created_at);
                 }
             }
+            if found.is_none() && !crate::hf_fallback::is_upstream_disabled(None) {
+                if let Ok(imp) =
+                    crate::hf_fallback::fetch_hf_upstream_repo(&raw_id, None, false, None)
+                {
+                    let (synth, _) = crate::hf_fallback::hf_import_to_synthetic_event(&imp);
+                    found = Some(synth);
+                    from_hf = true;
+                }
+            }
             let Some(ev) = found else {
                 write_json(
                     stream,
                     404,
-                    &json!({"ok": false, "error": format!("Model {model_id} not found on relays")}),
+                    &json!({"ok": false, "error": format!("Model {model_id} not found on relays or Hugging Face")}),
                     head_only,
                 )?;
                 return Ok(true);
@@ -1157,7 +1289,13 @@ pub fn try_handle_ui_request(
             write_json(
                 stream,
                 200,
-                &json!({"ok": true, "modelId": ev.model_id, "slices": slices}),
+                &json!({
+                    "ok": true,
+                    "modelId": ev.model_id,
+                    "archived": !from_hf,
+                    "source": if from_hf { "hf" } else { "relay" },
+                    "slices": slices,
+                }),
                 head_only,
             )?;
             Ok(true)
@@ -1222,7 +1360,7 @@ pub fn try_handle_ui_request(
         }
         ("POST", "/api/local/pull") => {
             let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-            let Some(model_id) = req
+            let Some(raw_model_id) = req
                 .get("modelId")
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
@@ -1236,11 +1374,39 @@ pub fn try_handle_ui_request(
                 )?;
                 return Ok(true);
             };
+            let is_dataset = req
+                .get("dataset")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let pull_args = if is_dataset {
+                Some(crate::args::parse_args(&["--dataset".to_string()]))
+            } else {
+                None
+            };
+            let (clean_id, _, _) =
+                crate::hf_fallback::normalize_hf_target(&raw_model_id, pull_args.as_ref());
+            let model_id = if clean_id.is_empty() {
+                raw_model_id.clone()
+            } else {
+                clean_id
+            };
             let slice = req
                 .get("slice")
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let want_publish = req
+                .get("publish")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let encoded_nsec = if want_publish && slice.is_none() {
+                ui.load_secret_key()
+                    .map(|(sk, _)| crate::bech32::encode_nsec(&sk))
+            } else {
+                None
+            };
+            let auto_publish = encoded_nsec.is_some();
+
             let cfg = ui.load_pledge_config();
             let dest = Path::new(&cfg.dir)
                 .join(sanitize_model_folder(&model_id))
@@ -1257,9 +1423,14 @@ pub fn try_handle_ui_request(
             let model_bg = model_id.clone();
             std::thread::spawn(move || {
                 let mut sink = Vec::new();
-                let res = crate::download::run_download(
+                let archived_seeded = Arc::new(AtomicBool::new(false));
+                let archived_seeded_cb = Arc::clone(&archived_seeded);
+                let ui_cb = Arc::clone(&ui_bg);
+                let cfg_cb = cfg.clone();
+                let model_cb = model_bg.clone();
+                let res = crate::download::run_download_with_opts(
                     &DownloadInput {
-                        model_id: model_bg,
+                        model_id: raw_model_id,
                         dir: dest.clone(),
                         relays,
                         revision: None,
@@ -1280,19 +1451,80 @@ pub fn try_handle_ui_request(
                             max_conns: Some(cfg.max_conns),
                         },
                     },
+                    crate::download::DownloadExtraOptions {
+                        args: pull_args.as_ref(),
+                        no_upstream: false,
+                        hf_mirrors: crate::hf_fallback::resolve_hf_mirrors(None),
+                        publish: auto_publish,
+                        nsec: encoded_nsec,
+                        on_published: Some(Box::new(
+                            move |tor, torrent_path, stage_dir, total_size| {
+                                ui_cb.upsert_published_persisted(
+                                    &model_cb,
+                                    &tor.info_hash_v1,
+                                    torrent_path,
+                                    stage_dir,
+                                    total_size,
+                                );
+                                *ui_cb.stats_cache.lock().unwrap() = None;
+                                let trackers: Vec<String> = nf_core::trackers::DEFAULT_TRACKERS
+                                    .iter()
+                                    .map(|s| s.to_string())
+                                    .collect();
+                                if let Ok(eng) = ui_cb.shared_seed_engine(&cfg_cb) {
+                                    if let Ok(handle) = eng.start_seed_rqbit(
+                                        &tor.info_hash_v1,
+                                        tor.torrent.clone(),
+                                        stage_dir,
+                                        trackers,
+                                    ) {
+                                        ui_cb.published_seeds.lock().unwrap().push(handle);
+                                        ui_cb
+                                            .live_seeding_swarms
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        archived_seeded_cb.store(true, Ordering::Relaxed);
+                                        let short_ih: String =
+                                            tor.info_hash_v1.chars().take(12).collect();
+                                        ui_cb.update_job(
+                                            job_id,
+                                            "seeding",
+                                            format!(
+                                                "Archived from HF & seeding {model_cb} ({short_ih})"
+                                            ),
+                                        );
+                                    }
+                                }
+                            },
+                        )),
+                    },
                     &crate::relay::PoolTransport,
                     &mut sink,
                 );
                 match res {
-                    Ok(0) => ui_bg.update_job(job_id, "completed", format!("SHA-256 verified at {dest}")),
-                    Ok(code) => ui_bg.update_job(job_id, "error", format!("Exited with status {code}")),
+                    Ok(0) => {
+                        if !archived_seeded.load(Ordering::Relaxed) {
+                            ui_bg.update_job(
+                                job_id,
+                                "completed",
+                                format!("SHA-256 verified at {dest}"),
+                            );
+                        }
+                    }
+                    Ok(code) => {
+                        ui_bg.update_job(job_id, "error", format!("Exited with status {code}"))
+                    }
                     Err(e) => ui_bg.update_job(job_id, "error", e.0),
                 }
             });
             write_json(
                 stream,
                 200,
-                &json!({"ok": true, "jobId": job_id, "modelId": model_id}),
+                &json!({
+                    "ok": true,
+                    "jobId": job_id,
+                    "modelId": model_id,
+                    "autoArchive": auto_publish,
+                }),
                 false,
             )?;
             Ok(true)

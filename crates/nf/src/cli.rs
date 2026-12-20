@@ -87,7 +87,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             };
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
-            crate::search::run_search(&query, &effective, transport, out)
+            crate::search::run_search_with_args(&query, Some(&args), &effective, transport, out)
         }
         "info" => {
             let model_id = match args.positional.first() {
@@ -96,7 +96,12 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             };
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
-            crate::search::run_info(&model_id, &effective, transport, out)
+            crate::search::run_info_with_args(&model_id, Some(&args), &effective, transport, out)
+        }
+        "revisions" => {
+            let relays = relay_list(&args);
+            let effective = if !relays.is_empty() { relays } else { env_relays() };
+            crate::hf_fallback::run_revisions(&args, &effective, transport, out)
         }
         "verify" => {
             let event_file = match flag(&args, "event-file") {
@@ -114,12 +119,12 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             let dir = flag(&args, "dir").unwrap_or_else(|| ".".to_string());
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
-            crate::download::run_download(
+            crate::download::run_download_with_opts(
                 &DownloadInput {
                     model_id,
                     dir,
                     relays: effective,
-                    revision: flag(&args, "revision"),
+                    revision: flag(&args, "revision").or_else(|| flag(&args, "rev")),
                     slice: flag(&args, "slice"),
                     slice_target_bytes: None,
                     authors: trusted_authors(&args),
@@ -130,6 +135,14 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     trackers: flag_all(&args, "tracker"),
                     seed: seed_policy(&args, false)?,
                     engine_options: engine_options(&args)?,
+                },
+                crate::download::DownloadExtraOptions {
+                    args: Some(&args),
+                    no_upstream: has_flag(&args, "no-upstream"),
+                    hf_mirrors: crate::hf_fallback::resolve_hf_mirrors(Some(&args)),
+                    publish: has_flag(&args, "publish"),
+                    nsec: flag(&args, "nsec"),
+                    on_published: None,
                 },
                 transport,
                 out,
@@ -167,12 +180,12 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             };
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
-            crate::download::run_model(
+            crate::download::run_model_with_args(
                 &crate::download::RunInput {
                     target,
                     dir: flag(&args, "dir"),
                     relays: effective,
-                    revision: flag(&args, "revision"),
+                    revision: flag(&args, "revision").or_else(|| flag(&args, "rev")),
                     authors: trusted_authors(&args),
                     runtime: rt,
                     file: flag(&args, "file"),
@@ -187,6 +200,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     extra_args: args.extra.clone(),
                     engine_options: engine_options(&args)?,
                 },
+                Some(&args),
                 transport,
                 out,
             )
@@ -211,12 +225,12 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             }
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
-            crate::seed::run_seed(
+            crate::seed::run_seed_with_args(
                 &crate::seed::SeedInput {
                     dir,
                     model_id,
                     relays: effective,
-                    revision: flag(&args, "revision"),
+                    revision: flag(&args, "revision").or_else(|| flag(&args, "rev")),
                     authors: trusted_authors(&args),
                     torrent_path: flag(&args, "torrent"),
                     name: flag(&args, "name"),
@@ -225,6 +239,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     policy: seed_policy(&args, true)?,
                     engine_options: engine_options(&args)?,
                 },
+                Some(&args),
                 transport,
                 out,
             )
@@ -588,8 +603,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             let cache_dir = flag(&args, "cache-dir")
                 .or_else(|| flag(&args, "dir"))
                 .map(std::path::PathBuf::from);
-            let upstream_base = flag(&args, "upstream")
-                .unwrap_or_else(|| crate::hf_proxy::DEFAULT_UPSTREAM.to_string());
+            let upstream_base = crate::hf_fallback::resolve_upstream_endpoint(Some(&args));
             let eng_opts = engine_options(&args)?;
             let peer_timeout_ms = duration_flag(&args, "peer-timeout")?.unwrap_or(10_000);
             let stall_timeout_ms = duration_flag(&args, "stall-timeout")?.unwrap_or(30_000);
@@ -603,7 +617,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     p2p: !has_flag(&args, "no-p2p"),
                     peer_timeout_ms,
                     stall_timeout_ms,
-                    upstream_fallback: !has_flag(&args, "no-upstream"),
+                    upstream_fallback: !crate::hf_fallback::is_upstream_disabled(Some(&args)),
                     upstream_base,
                     cache_ttl_ms: 30_000,
                     ui_enabled: true,
@@ -637,8 +651,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             let cache_dir = flag(&args, "cache-dir")
                 .or_else(|| flag(&args, "dir"))
                 .map(std::path::PathBuf::from);
-            let upstream_base = flag(&args, "upstream")
-                .unwrap_or_else(|| crate::hf_proxy::DEFAULT_UPSTREAM.to_string());
+            let upstream_base = crate::hf_fallback::resolve_upstream_endpoint(Some(&args));
             let eng_opts = engine_options(&args)?;
             let peer_timeout_ms = duration_flag(&args, "peer-timeout")?.unwrap_or(10_000);
             let stall_timeout_ms = duration_flag(&args, "stall-timeout")?.unwrap_or(30_000);
@@ -652,7 +665,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     p2p: !has_flag(&args, "no-p2p"),
                     peer_timeout_ms,
                     stall_timeout_ms,
-                    upstream_fallback: !has_flag(&args, "no-upstream"),
+                    upstream_fallback: !crate::hf_fallback::is_upstream_disabled(Some(&args)),
                     upstream_base,
                     cache_ttl_ms: 30_000,
                     ui_enabled,

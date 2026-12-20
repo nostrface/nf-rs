@@ -553,6 +553,10 @@ pub fn fetch_hf_repo(id: &str, options: &HfImportOptions) -> Result<HfImport, St
     Ok(imp)
 }
 
+pub fn is_hf_repo_id(id: &str) -> bool {
+    is_repo_id(id.trim())
+}
+
 fn is_repo_id(id: &str) -> bool {
     let ok_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
     let parts: Vec<&str> = id.split('/').collect();
@@ -560,4 +564,157 @@ fn is_repo_id(id: &str) -> bool {
         return false;
     }
     true
+}
+
+#[derive(Debug, Default)]
+pub struct HfSearchOptions {
+    pub repo_type: Option<HfRepoType>,
+    pub limit: Option<usize>,
+    pub timeout_ms: Option<u64>,
+    pub token: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+/// Search Hugging Face Hub (`GET /api/{models|datasets}?search=<q>&limit=<n>&full=true`).
+pub fn search_hf_repos(query: &str, options: &HfSearchOptions) -> Result<Vec<HfImport>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let repo_type = options.repo_type.unwrap_or(HfRepoType::Model);
+    let limit = options.limit.unwrap_or(20).clamp(1, 100);
+    let endpoint = options
+        .endpoint
+        .as_deref()
+        .unwrap_or(HF_ENDPOINT)
+        .trim_end_matches('/')
+        .to_string();
+    let timeout_ms = options.timeout_ms.unwrap_or(HF_TIMEOUT_MS);
+    let url = format!(
+        "{endpoint}/api/{}s?search={}&limit={limit}&full=true",
+        repo_type.as_str(),
+        percent_encode(q)
+    );
+    let (body, _) = http_get_json(&url, options.token.as_deref(), timeout_ms)?;
+    parse_hf_search_results(&body, repo_type, &endpoint)
+}
+
+pub fn parse_hf_search_results(
+    body: &Value,
+    repo_type: HfRepoType,
+    endpoint: &str,
+) -> Result<Vec<HfImport>, String> {
+    let Some(arr) = body.as_array() else {
+        return Err("hf-search: expected JSON array".to_string());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Ok(imp) = parse_hf_repo_api(
+            item,
+            &HfImportOptions {
+                repo_type: Some(repo_type),
+                endpoint: Some(endpoint.to_string()),
+                ..Default::default()
+            },
+        ) {
+            if !imp.model_id.is_empty() {
+                out.push(imp);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct HfCommitInfo {
+    pub id: String,
+    pub title: String,
+    pub created_at: i64,
+}
+
+/// Fetch upstream commit history (`GET /api/{models|datasets}/<id>/commits/<rev>`).
+pub fn fetch_hf_commits(id: &str, options: &HfImportOptions) -> Result<Vec<HfCommitInfo>, String> {
+    let repo_type = options.repo_type.unwrap_or(HfRepoType::Model);
+    if !is_repo_id(id) {
+        return Err(format!("hf-commits: invalid {} id \"{id}\"", repo_type.as_str()));
+    }
+    let endpoint = options
+        .endpoint
+        .as_deref()
+        .unwrap_or(HF_ENDPOINT)
+        .trim_end_matches('/')
+        .to_string();
+    let timeout_ms = options.timeout_ms.unwrap_or(HF_TIMEOUT_MS);
+    let rev = options
+        .revision
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("main");
+    let url = format!(
+        "{endpoint}/api/{}s/{}/commits/{}",
+        repo_type.as_str(),
+        encode_id(id),
+        percent_encode(rev)
+    );
+    let (body, _) = http_get_json(&url, options.token.as_deref(), timeout_ms)?;
+    parse_hf_commits(&body)
+}
+
+pub fn parse_hf_commits(body: &Value) -> Result<Vec<HfCommitInfo>, String> {
+    let Some(arr) = body.as_array() else {
+        return Err("hf-commits: expected JSON array".to_string());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue };
+        let id = obj
+            .get("id")
+            .or_else(|| obj.get("commit_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        let title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let created_at = ["createdAt", "date", "created_at"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()).and_then(parse_rfc3339_unix))
+            .unwrap_or(0);
+        out.push(HfCommitInfo {
+            id,
+            title,
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+/// Minimal civil-date RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) -> Unix seconds parser.
+fn parse_rfc3339_unix(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Howard Hinnant's civil_from_days / days_from_civil algorithm
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
