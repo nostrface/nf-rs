@@ -18,6 +18,7 @@ pub mod nip35;
 pub mod oap;
 pub mod oap_records;
 pub use oap_records::{create_oap_archive_events, OapArchive, OapRecords};
+pub mod patch;
 pub mod relay;
 pub mod slices;
 pub mod social;
@@ -42,6 +43,16 @@ pub use oap::{
     is_valid_oap_content_id,
     should_exclude_oap_path,
     OAP_LEGACY_MANIFEST_EVENT_KIND, OAP_LOCATION_EVENT_KIND, OAP_MANIFEST_EVENT_KIND, OAP_VERSION,
+};
+pub use patch::{
+    base64_to_bytes, build_weight_patch_event_template, bytes_to_base64,
+    create_weight_patch_event, decode_and_verify_weight_patch, dequantize_q4_nibble_vector,
+    inspect_weight_patch_bytes, is_zlib_header, parse_safetensors_header,
+    parse_weight_patch_event, parse_weight_patch_event_with_opts, zlib_compress, zlib_decompress,
+    InspectedWeightPatch, ParsedSafetensorsHeader, ParsedWeightPatchEvent, Rank1LayerDescriptor,
+    SafetensorsTensorInfo, VerifiedWeightPatch, WeightPatchEventBuild, WeightPatchFormat,
+    WeightPatchInput, MAX_PATCH_RAW_BYTES, MAX_PATCH_ZLIB_BYTES, MAX_QR_BINARY_BYTES,
+    PATCH_ENCODING, WEIGHT_PATCH_EVENT_KIND,
 };
 pub use relay::{RelayPool, RelayPoolOptions};
 pub use slices::{

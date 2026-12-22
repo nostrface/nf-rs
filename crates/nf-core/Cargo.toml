@@ -14,5 +14,7 @@ k256 = { version = "0.13", features = ["schnorr"] }
 getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.23"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
 tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }

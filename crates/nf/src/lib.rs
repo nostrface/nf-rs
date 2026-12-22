@@ -9,6 +9,7 @@ pub mod hf_fallback;
 pub mod hf_import;
 pub mod hf_proxy;
 pub mod import;
+pub mod patch;
 pub mod pledge;
 pub mod publish;
 pub mod relay;

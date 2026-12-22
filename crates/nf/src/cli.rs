@@ -520,6 +520,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
         "hf-import" => {
             crate::hf_import::run_hf_import(&args, out, std::env::var("NF_HF_FIXTURE").ok().as_deref())
         }
+        "patch" => crate::patch::run_patch(&args, transport, out),
         "comment" => {
             let model_id = match args.positional.first() {
                 Some(m) => m.clone(),
