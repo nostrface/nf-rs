@@ -1,5 +1,6 @@
 pub mod args;
 pub mod bech32;
+pub mod claim;
 pub mod cli;
 pub mod cross_seed;
 pub mod download;

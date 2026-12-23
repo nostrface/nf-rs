@@ -79,6 +79,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             crate::util::write_json_pretty(out, &res);
             Ok(0)
         }
+        "claim" => crate::claim::run_claim(&args, out),
         "publish" => crate::publish::run_publish(&args, transport, out),
         "search" => {
             let query = match args.positional.first() {
