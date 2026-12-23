@@ -138,7 +138,13 @@ fn global_help_exits_zero() {
     for arg in ["--help", "-h", "help"] {
         let (code, out) = run(&[arg], &t);
         assert_eq!(code, 0, "{arg} exit code");
-        assert!(out.contains("usage (NostrFace CLI"), "{arg} usage text");
+        assert!(out.contains("NostrFace CLI (nf) — https://nostrface.co"), "{arg} usage header");
+        assert!(out.contains("Download & Run:"), "{arg} Download & Run group");
+        assert!(out.contains("Seed & Rescue:"), "{arg} Seed & Rescue group");
+        assert!(out.contains("Discover & Verify:"), "{arg} Discover & Verify group");
+        assert!(out.contains("Publish & Patch:"), "{arg} Publish & Patch group");
+        assert!(out.contains("Operators & Tools:"), "{arg} Operators & Tools group");
+        assert!(out.contains("nf <command> --help"), "{arg} footer");
     }
 }
 
@@ -147,7 +153,41 @@ fn global_help_before_subcommand() {
     let t = MockTransport::empty();
     let (code, out) = run(&["--help"], &t);
     assert_eq!(code, 0);
-    assert!(out.starts_with("usage (NostrFace CLI"));
+    assert!(out.starts_with("NostrFace CLI (nf) — https://nostrface.co"));
+    for line in out.lines() {
+        assert!(line.chars().count() <= 80, "line exceeds 80 cols ({}): {line}", line.chars().count());
+    }
+}
+
+#[test]
+fn per_command_help_exits_zero() {
+    let t = MockTransport::empty();
+    let cmds = [
+        "pull", "download", "run", "ui", "serve", "hf-proxy",
+        "pledge", "auto-seed", "seed", "cross-seed", "seed-hf-cache", "seed-status",
+        "search", "info", "revisions", "verify",
+        "publish", "claim", "patch", "comment", "report",
+        "import", "scrape", "hf-import", "torznab", "upgrade", "update", "version",
+    ];
+    for cmd in cmds {
+        let (c1, out1) = run(&[cmd, "--help"], &t);
+        let (c2, out2) = run(&[cmd, "-h"], &t);
+        let (c3, out3) = run(&["help", cmd], &t);
+        assert_eq!(c1, 0, "{cmd} --help exit code");
+        assert_eq!(c2, 0, "{cmd} -h exit code");
+        assert_eq!(c3, 0, "help {cmd} exit code");
+        assert_eq!(out1, out2, "{cmd} --help vs -h");
+        assert_eq!(out1, out3, "{cmd} --help vs help {cmd}");
+        assert!(out1.contains("Usage:"), "{cmd} missing Usage:");
+        assert!(out1.contains("Examples:"), "{cmd} missing Examples:");
+        for line in out1.lines() {
+            assert!(
+                line.chars().count() <= 78,
+                "{cmd} help line exceeds 78 cols ({}): {line}",
+                line.chars().count()
+            );
+        }
+    }
 }
 
 // ---- parseByteRate unit semantics ----
@@ -626,8 +666,8 @@ fn pledge_help_exits_zero() {
     let t = MockTransport::empty();
     let (code, out) = run(&["pledge", "--help"], &t);
     assert_eq!(code, 0);
-    assert!(out.contains("usage (NostrFace CLI"));
-    assert!(out.contains("nf pledge"));
+    assert!(out.starts_with("nf pledge —"));
+    assert!(out.contains("--disk <size>"));
 }
 
 #[test]
@@ -1483,16 +1523,22 @@ fn pledge_cross_seed_session_degraded_launch_and_adoption_consumption() {
 
 #[test]
 fn pledge_usage_pull_line_has_org_name_dir() {
-    // goal #7873 (delta E): usage.rs pull line matches cli.ts:64
-    let u = nf::usage::usage();
+    let pull_help = nf::usage::command_help("pull").expect("pull command help");
     assert!(
-        u.contains("[--dir ./org/name]"),
-        "usage pull line uses [--dir ./org/name]"
+        pull_help.contains("default: ./<org>/<model>"),
+        "pull help documents default ./<org>/<model> dir"
     );
     assert!(
-        !u.contains("<org/name> --dir ./models"),
+        !pull_help.contains("--dir ./models"),
         "old --dir ./models pull form removed"
     );
+    for line in nf::usage::usage().lines() {
+        assert!(
+            line.chars().count() <= 80,
+            "usage line exceeds 80 chars ({}): {line}",
+            line.chars().count()
+        );
+    }
 }
 
 // ---- seed-status --seeding optional-value parity (goal #7857) ----

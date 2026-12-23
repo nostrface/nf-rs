@@ -583,8 +583,11 @@ fn apply_rejects_shape_mismatch_bad_dtype_and_tampered_event() {
     assert_eq!(code3, 1);
     assert!(out3.contains("SHA-256 mismatch"), "got: {out3}");
 
-    // Usage includes patch
-    assert!(nf::usage::usage().contains("nf patch <inspect|list|publish|export|apply>"));
+    // Usage includes patch and per-command help lists all subcommands
+    assert!(nf::usage::usage().contains("patch <subcmd>"));
+    let patch_help = nf::usage::command_help("patch").expect("patch help");
+    assert!(patch_help.contains("nf patch inspect"));
+    assert!(patch_help.contains("nf patch apply"));
 
     let _ = fs::remove_dir_all(&dir);
 }

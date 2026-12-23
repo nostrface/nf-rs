@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::args::{flag, flag_all, has_flag, has_flag_entry, parse_args, relay_list};
 use crate::relay::{PoolTransport, RelayTransport};
-use crate::usage::usage;
+use crate::usage::{command_help, usage};
 use crate::util::{
     duration_flag, engine_options, env_nsec, env_relays, seed_policy, trusted_authors,
     write_json_compact,
@@ -54,13 +54,25 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
     let rest = if argv.len() > 1 { &argv[1..] } else { &[] };
     let args = parse_args(rest);
 
-    // aa0eaf6 delta: global --help/-h/help interception before subcommand dispatch.
-    if cmd.is_none()
-        || matches!(cmd.unwrap().as_str(), "--help" | "-h" | "help")
-        || has_flag(&args, "help")
-        || args.positional.iter().any(|p| p == "-h")
-    {
+    // Global and per-command help interception before subcommand dispatch.
+    if cmd.is_none() || matches!(cmd.unwrap().as_str(), "--help" | "-h") {
         let _ = writeln!(out, "{}", usage());
+        return Ok(0);
+    }
+    if cmd.unwrap().as_str() == "help" {
+        if let Some(sub) = args.positional.first().and_then(|s| command_help(s)) {
+            let _ = writeln!(out, "{sub}");
+        } else {
+            let _ = writeln!(out, "{}", usage());
+        }
+        return Ok(0);
+    }
+    if has_flag(&args, "help") || args.positional.iter().any(|p| p == "-h") {
+        if let Some(h) = command_help(cmd.unwrap().as_str()) {
+            let _ = writeln!(out, "{h}");
+        } else {
+            let _ = writeln!(out, "{}", usage());
+        }
         return Ok(0);
     }
 
