@@ -472,7 +472,7 @@ pub fn http_get_json(url: &str, token: Option<&str>, timeout_ms: u64) -> Result<
     let mut req = agent
         .get(url)
         .header("Accept", "application/json")
-        .header("User-Agent", "nostrface-cli/0.2");
+        .header("User-Agent", concat!("nf-rs/", env!("CARGO_PKG_VERSION")));
     if let Some(t) = token {
         if !t.is_empty() && is_token_eligible_url(url) {
             req = req.header("Authorization", &format!("Bearer {t}"));

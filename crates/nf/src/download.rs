@@ -1130,7 +1130,7 @@ fn probe_range_total(agent: &ureq::Agent, url: &str) -> Option<u64> {
             .get(url)
             .header("Accept", "*/*")
             .header("Accept-Encoding", "identity")
-            .header("User-Agent", "nostrface-cli/0.2")
+            .header("User-Agent", crate::update::USER_AGENT)
             .header("Range", "bytes=0-0");
         if is_hf_host(url) {
             if let Some(tok) = hf_token_from_env() {
@@ -1325,7 +1325,7 @@ fn download_file_http_parallel(
                             .get(url)
                             .header("Accept", "*/*")
                             .header("Accept-Encoding", "identity")
-                            .header("User-Agent", "nostrface-cli/0.2")
+                            .header("User-Agent", crate::update::USER_AGENT)
                             .header("Range", &format!("bytes={start}-{end}"));
                         if let Some(ref tok) = hf_tok {
                             req = req.header("Authorization", &format!("Bearer {tok}"));
@@ -1527,7 +1527,7 @@ pub fn download_file_http_sized(
     let mut req = stream_agent
         .get(url)
         .header("Accept", "*/*")
-        .header("User-Agent", "nostrface-cli/0.2");
+        .header("User-Agent", crate::update::USER_AGENT);
     if existing_len > 0 {
         req = req.header("Range", &format!("bytes={existing_len}-"));
     }

@@ -417,7 +417,7 @@ fn http_get_json_6529(url: &str, timeout_ms: u64) -> Result<Value, String> {
     let mut resp = agent
         .get(url)
         .header("Accept", "application/json")
-        .header("User-Agent", "nostrface-cli/0.2")
+        .header("User-Agent", crate::update::USER_AGENT)
         .call()
         .map_err(|e| format!("http GET {url}: {e}"))?;
     let status = resp.status().as_u16();

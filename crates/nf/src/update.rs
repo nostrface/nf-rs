@@ -9,6 +9,7 @@ use serde_json::json;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const FLAVOR: &str = "rust";
+pub const USER_AGENT: &str = concat!("nf-rs/", env!("CARGO_PKG_VERSION"));
 pub const DEFAULT_RELEASES_URL: &str = "https://nostrface.co/api/releases";
 const CHECK_INTERVAL_SECS: u64 = 24 * 3600;
 const PASSIVE_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -152,7 +153,7 @@ pub fn resolve_latest(flavor: &str, releases_url: Option<&str>, timeout: Duratio
     );
 
     // 1. Primary: edge-cached nostrface.co/api/releases
-    if let Ok(mut resp) = agent.get(&url).header("User-Agent", "nostrface-cli").call() {
+    if let Ok(mut resp) = agent.get(&url).header("User-Agent", USER_AGENT).call() {
         if resp.status().as_u16() == 200 {
             if let Ok(text) = resp.body_mut().read_to_string() {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -182,7 +183,7 @@ pub fn resolve_latest(flavor: &str, releases_url: Option<&str>, timeout: Duratio
     let gh_url = format!("https://github.com/{repo}/releases/latest");
     let resp = no_redir
         .head(&gh_url)
-        .header("User-Agent", "nostrface-cli")
+        .header("User-Agent", USER_AGENT)
         .call()
         .map_err(|e| format!("failed to check latest release: {e}"))?;
     if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
@@ -375,7 +376,7 @@ pub fn upgrade(opts: UpgradeOptions) -> Result<serde_json::Value, String> {
     // 1. Fetch SHA256SUMS
     let mut sums_resp = agent
         .get(&format!("{base}/SHA256SUMS"))
-        .header("User-Agent", "nostrface-cli")
+        .header("User-Agent", USER_AGENT)
         .call()
         .map_err(|e| format!("fetch SHA256SUMS: {e}"))?;
     if sums_resp.status().as_u16() != 200 {
@@ -401,7 +402,7 @@ pub fn upgrade(opts: UpgradeOptions) -> Result<serde_json::Value, String> {
         let archive_path = work_dir.join(&asset);
         let mut dl_resp = agent
             .get(&format!("{base}/{asset}"))
-            .header("User-Agent", "nostrface-cli")
+            .header("User-Agent", USER_AGENT)
             .call()
             .map_err(|e| format!("download {asset}: {e}"))?;
         if dl_resp.status().as_u16() != 200 {

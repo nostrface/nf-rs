@@ -1161,7 +1161,7 @@ pub fn default_fetch_json(url: &str) -> Result<Value, String> {
     let mut resp = agent
         .get(url)
         .header("Accept", "application/json")
-        .header("User-Agent", "nostrface-cli/0.2")
+        .header("User-Agent", crate::update::USER_AGENT)
         .call()
         .map_err(|e| format!("fetch {url}: {e}"))?;
     let status = resp.status().as_u16();

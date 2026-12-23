@@ -121,7 +121,7 @@ fn check_upstream_claim_readme(verify_url: &str, lab_id: &str) -> Res<bool> {
     let agent = ureq::Agent::new_with_config(config);
     let mut resp = agent
         .get(verify_url)
-        .header("User-Agent", "nostrface-cli/claim")
+        .header("User-Agent", crate::update::USER_AGENT)
         .call()
         .map_err(|e| format!("claim: verify failed: {e}"))?;
     let status = resp.status().as_u16();

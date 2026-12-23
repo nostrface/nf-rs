@@ -646,7 +646,7 @@ pub fn download_and_verify_hf_non_lfs_file(
         let mut req = agent
             .get(&url)
             .header("Accept", "*/*")
-            .header("User-Agent", "nostrface-cli/0.3");
+            .header("User-Agent", crate::update::USER_AGENT);
         if crate::download::is_hf_host(&url) {
             if let Some(ref tok) = hf_tok {
                 req = req.header("Authorization", &format!("Bearer {tok}"));
