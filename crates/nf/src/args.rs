@@ -44,6 +44,7 @@ pub const BOOLEAN_FLAGS: &[&str] = &[
     "no-open",
     "hf",
     "zlib",
+    "show",
 ];
 
 pub fn parse_args(argv: &[String]) -> ParsedArgs {

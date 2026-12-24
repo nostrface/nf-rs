@@ -12,6 +12,7 @@ pub mod hf_proxy;
 pub mod import;
 pub mod patch;
 pub mod pledge;
+pub mod profile;
 pub mod publish;
 pub mod relay;
 pub mod rqbit_engine;

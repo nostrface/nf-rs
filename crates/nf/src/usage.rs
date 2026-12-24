@@ -30,6 +30,7 @@ pub fn usage() -> String {
         "Publish & Patch:",
         "  publish <dir>          Hash, create .torrent, and publish to Nostr",
         "  claim <org>            Create/load publisher key & HF verify snippet",
+        "  profile                Configure Nostr identity, Zaps & Monero Xaps",
         "  patch <subcmd>         Inspect, list, publish, export, or apply patches",
         "  comment <model>        Post a review or comment on a model",
         "  report <model>         Report spam, malware, or mislabeled entries",
@@ -423,6 +424,31 @@ Options:
 Examples:
   nf claim my-ai-lab
   nf claim my-ai-lab --verify",
+        ),
+        "profile" => Some(
+            "\
+nf profile — Configure Nostr identity, Lightning Zaps & Monero Xaps
+
+Usage:
+  nf profile [options]
+
+Options:
+  --show                   Show current profile (default if no edits)
+  --name <str>             Display name (kind:0 name)
+  --about <str>            Short bio or lab description (kind:0 about)
+  --lud16 <user@domain>    Lightning Address for NIP-57 Zaps
+  --xmr <addr>             Monero mainnet address (kind:10133 + kind:0)
+  --website <https://...>  Website URL (must start with https://)
+  --picture <https://...>  Avatar image URL (must start with https://)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / OW_NSEC env)
+  --key-file <path>        Publisher key file (default: publisher.key)
+  --relay, --relays <url>  Nostr relay URL(s), comma-separated
+  --json                   Output structured JSON
+
+Examples:
+  nf profile --show
+  nf profile --name \"OpenLab\" --lud16 lab@getalby.com
+  nf profile --xmr 89BX1B... --json",
         ),
         "patch" => Some(
             "\

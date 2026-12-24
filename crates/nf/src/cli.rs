@@ -92,6 +92,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             Ok(0)
         }
         "claim" => crate::claim::run_claim(&args, out),
+        "profile" => crate::profile::run_profile(&args, transport, out),
         "publish" => crate::publish::run_publish(&args, transport, out),
         "search" => {
             let query = match args.positional.first() {
