@@ -1,6 +1,6 @@
 [package]
 name = "nf-relay"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 description = "High-efficiency SQLite-WAL NostrFace relay (NIP-01/09/11/25/28/35/56 + NIP-5A/NKIP-0002/OAP + gzipped catalog HTTP endpoints)"
 license = "MIT"

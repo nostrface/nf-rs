@@ -541,4 +541,13 @@ fn hf_proxy_end_to_end_models_datasets_range_tamper_traversal_and_upstream() {
     let (status, _, _) = raw_http(strict.port, "GET", "/api/models/unindexed/repo", &[]);
     assert_eq!(status, 404);
     strict.close();
+
+    assert_eq!(
+        nf::hf_proxy::hf_endpoint_usage_hint("http://127.0.0.1:8765", false),
+        "export HF_ENDPOINT=http://127.0.0.1:8765"
+    );
+    assert_eq!(
+        nf::hf_proxy::hf_endpoint_usage_hint("http://127.0.0.1:8765", true),
+        "$env:HF_ENDPOINT=\"http://127.0.0.1:8765\""
+    );
 }

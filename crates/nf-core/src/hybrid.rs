@@ -163,9 +163,22 @@ pub fn compare_torrent_paths(a: &str, b: &str) -> std::cmp::Ordering {
     ca.len().cmp(&cb.len())
 }
 
+fn is_valid_torrent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && !name.bytes().any(|b| b == 0)
+}
+
 fn validate_path(p: &str) -> Result<Vec<&str>, String> {
+    if p.is_empty() || p.contains('\\') || p.contains(':') || p.bytes().any(|b| b == 0) {
+        return Err(format!("hybrid torrent: invalid file path \"{p}\""));
+    }
     let parts: Vec<&str> = p.split('/').collect();
-    if p.is_empty() || parts.iter().any(|c| c.is_empty() || *c == "." || *c == "..") {
+    if parts.iter().any(|c| c.is_empty() || *c == "." || *c == "..") {
         return Err(format!("hybrid torrent: invalid file path \"{p}\""));
     }
     Ok(parts)
@@ -374,7 +387,7 @@ pub fn assemble_hybrid_torrent(
     creation_date: CreationDate,
     private: bool,
 ) -> Result<HybridTorrent, String> {
-    if name.is_empty() || name.contains('/') {
+    if !is_valid_torrent_name(name) {
         return Err(format!("hybrid torrent: invalid name \"{name}\""));
     }
     if hashed.entries.is_empty() {
@@ -580,7 +593,7 @@ fn bencode_binary_key_dict(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
 /// Build a hybrid v1+v2 torrent, streaming every file once (1 MiB constant buffer).
 pub fn create_hybrid_torrent(options: &HybridTorrentOptions) -> Result<HybridTorrent, String> {
     let name = options.name.as_str();
-    if name.is_empty() || name.contains('/') {
+    if !is_valid_torrent_name(name) {
         return Err(format!("hybrid torrent: invalid name \"{name}\""));
     }
     let hashed = hash_hybrid_files(&options.files, options.piece_length, options.sha256)?;

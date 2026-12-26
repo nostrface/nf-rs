@@ -535,3 +535,45 @@ fn seed_hf_cache_seed_time_bare_true_exits_nonzero() {
         "reference --seed-time error expected:\n{out}"
     );
 }
+
+#[test]
+fn seed_hf_cache_follows_blob_symlinks_normalizes_posix_paths_and_skips_os_junk() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cache_dir = temp_store("symlink-blobs");
+    let repo = cache_dir.join("models--org--symlinked");
+    let blobs_dir = repo.join("blobs");
+    let snap_dir = repo.join("snapshots").join("revSYM");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    std::fs::create_dir_all(snap_dir.join("sub")).unwrap();
+    std::fs::create_dir_all(repo.join("refs")).unwrap();
+    std::fs::write(repo.join("refs").join("main"), "revSYM").unwrap();
+
+    let weights = b"symlinked-hf-blob-weights-payload";
+    let blob_sha = sha256_hex(weights);
+    let blob_path = blobs_dir.join(&blob_sha);
+    std::fs::write(&blob_path, weights).unwrap();
+
+    let snap_link = snap_dir.join("sub").join("model.safetensors");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&blob_path, &snap_link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&blob_path, &snap_link)
+        .or_else(|_| std::fs::hard_link(&blob_path, &snap_link))
+        .unwrap();
+
+    // Write Windows/macOS OS junk files that must be excluded + .gitattributes which is preserved
+    std::fs::write(snap_dir.join("Desktop.ini"), b"[.ShellClassInfo]\r\n").unwrap();
+    std::fs::write(snap_dir.join("sub").join("Thumbs.db"), b"junk").unwrap();
+    std::fs::write(snap_dir.join(".DS_Store"), b"junk").unwrap();
+    std::fs::write(snap_dir.join(".gitattributes"), b"*.safetensors filter=lfs\n").unwrap();
+
+    let walked = nf::seed_hf_cache::walk_snapshot_files(&snap_dir);
+    assert_eq!(
+        walked,
+        vec![
+            (".gitattributes".to_string(), 25),
+            ("sub/model.safetensors".to_string(), weights.len() as u64),
+        ],
+        "must follow blob symlink, emit POSIX '/' path, preserve .gitattributes, and exclude Desktop.ini / Thumbs.db / .DS_Store"
+    );
+}

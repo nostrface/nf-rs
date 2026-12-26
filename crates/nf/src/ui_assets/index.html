@@ -981,7 +981,7 @@
                 <button id="sw-cross-seed" type="button" class="switch on" role="switch" aria-checked="true"></button>
               </div>
 
-              <div class="switch-row" style="margin-top:12px;">
+              <div id="row-autostart" class="switch-row" style="margin-top:12px;">
                 <div>
                   <div style="font-weight:500;">Launch at login</div>
                   <div style="font-size:11.5px;color:var(--ow-ink-dim);">Installs or removes the macOS LaunchAgent / Linux systemd user unit.</div>
@@ -1356,7 +1356,9 @@
       const navRelays = document.getElementById("nav-relays-count");
       if (navRelays) navRelays.textContent = relayCount;
       document.getElementById("rail-disk").textContent = fmtBytes(s.diskUsedBytes || 0);
-      document.getElementById("hf-cmd").textContent = `export HF_ENDPOINT=${endpoint}`;
+      document.getElementById("hf-cmd").textContent = s.os === "windows" ? `$env:HF_ENDPOINT="${endpoint}"` : `export HF_ENDPOINT=${endpoint}`;
+      const rowAutostart = document.getElementById("row-autostart");
+      if (rowAutostart) rowAutostart.style.display = s.os === "windows" ? "none" : "";
       document.getElementById("cfg-path").textContent = s.configPath || "~/.config/nostrface/seeder.json";
       document.getElementById("nav-auto-dot").className = state.includeCrossSeed ? "dot dot-green" : "dot dot-gray";
       renderSeedViz(s);

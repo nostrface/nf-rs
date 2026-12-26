@@ -475,6 +475,29 @@ impl RelayStore {
         self.db_path.as_deref()
     }
 
+    /// Read `(total_events, kind_2003_archives)` from an existing SQLite DB file
+    /// strictly read-only (`SQLITE_OPEN_READ_ONLY`), avoiding WAL initialization
+    /// or write-handle contention when polling status while the relay is stopped.
+    pub fn read_only_counts(raw_data_path: &Path) -> Option<(usize, usize)> {
+        let (db_path_opt, _) = resolve_data_paths(Some(raw_data_path));
+        let db_path = db_path_opt?;
+        if !db_path.is_file() {
+            return None;
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+        conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind = 2003 THEN 1 ELSE 0 END), 0) FROM events",
+            [],
+            |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)),
+        )
+        .ok()
+    }
+
     /// Return `(total_events, kind_2003_archives)` currently stored in SQLite.
     pub fn counts(&self) -> (usize, usize) {
         self.with_read_conn(|conn| {
@@ -762,7 +785,12 @@ impl RelayStore {
         F: FnOnce(&Connection) -> Result<T, String>,
     {
         if let Some(ref p) = self.db_path {
-            let ro = Connection::open(p).map_err(|e| format!("sqlite ro open: {e}"))?;
+            let ro = Connection::open_with_flags(
+                p,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| format!("sqlite ro open: {e}"))?;
             configure_connection(&ro, true)?;
             f(&ro)
         } else {

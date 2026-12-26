@@ -560,7 +560,9 @@ pub fn run_download_with_opts(
                 let mut part_os = dest.as_os_str().to_os_string();
                 part_os.push(".part");
                 let part = PathBuf::from(part_os);
-                match std::fs::write(&part, &inline_bytes).and_then(|_| std::fs::rename(&part, &dest)) {
+                match std::fs::write(&part, &inline_bytes)
+                    .and_then(|_| crate::util::atomic_rename_retry(&part, &dest))
+                {
                     Ok(_) => {
                         results.push(json!({
                             "name": f.name,
@@ -842,7 +844,10 @@ pub fn run_download_with_opts(
                             sha256: f.sha256.clone().unwrap_or_default(),
                         })
                         .collect();
-                    let paths: Vec<PathBuf> = target_files.iter().map(|f| dir.join(&f.name)).collect();
+                    let paths: Vec<PathBuf> = target_files
+                        .iter()
+                        .map(|f| safe_join(dir, &f.name).unwrap_or_else(|| dir.join(&f.name)))
+                        .collect();
                     let plan = engine::plan_sources(
                         &input.engine_options,
                         &parsed.trackers,
@@ -957,21 +962,69 @@ pub fn web_seed_file_urls(seed: &nf_core::nip35::WebSeed, file_path: &str, torre
     out
 }
 
-/// Resolve `name` under `dir`, refusing paths that escape it (empty, `.`, `..`,
-/// leading `/` or `\`, `\0`, backslashes, or Windows drive-letter prefixes).
+fn is_win32_reserved_device_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Resolve POSIX relative `name` under `dir`, refusing any path that escapes or
+/// hits Win32/NTFS hazards:
+/// - empty paths, leading/trailing `/`, any `\`, control chars `0x00..=0x1F`,
+/// - any segment that is `""`, `"."`, `".."`, ends with `' '` or `'.'`,
+///   contains `:` (blocks `C:foo` drive-relative escape and `file:ads` NTFS ADS),
+///   or contains `< > " | ? *`,
+/// - any segment whose case-insensitive stem (before first `.`) matches Win32
+///   reserved device names `CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`.
 pub fn safe_join(dir: &Path, name: &str) -> Option<PathBuf> {
-    let bytes = name.as_bytes();
     if name.is_empty()
         || name.starts_with('/')
-        || name.starts_with('\\')
-        || name.contains('\0')
-        || name.contains('\\')
-        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
-        || name.split('/').any(|c| c.is_empty() || c == ".." || c == ".")
+        || name.ends_with('/')
+        || name.bytes().any(|b| b <= 0x1F || b == b'\\')
     {
         return None;
     }
-    Some(dir.join(name))
+    let mut out = dir.to_path_buf();
+    for seg in name.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.ends_with(' ')
+            || seg.ends_with('.')
+            || seg
+                .bytes()
+                .any(|b| matches!(b, b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+            || is_win32_reserved_device_name(seg)
+        {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
 }
 
 /// Strictly match HTTPS Hugging Face hosts with no userinfo (`@`).
@@ -1462,7 +1515,8 @@ fn download_file_http_parallel(
         .map_err(|e| format!("sha256 {}: {e}", part.display()))?;
     if actual == expected_sha256.to_lowercase() {
         let _ = std::fs::remove_file(&chunks_path);
-        std::fs::rename(part, dest).map_err(|e| format!("rename to {}: {e}", dest.display()))?;
+        crate::util::atomic_rename_retry(part, dest)
+            .map_err(|e| format!("rename to {}: {e}", dest.display()))?;
         if show_progress {
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let session_bytes = total_size.saturating_sub(already_done_bytes);
@@ -1549,7 +1603,7 @@ pub fn download_file_http_sized(
                 if existing_len == sz {
                     if let Ok(actual) = nf_core::verify::sha256_file(&part.to_string_lossy()) {
                         if actual.eq_ignore_ascii_case(expected_sha256) {
-                            std::fs::rename(&part, dest)
+                            crate::util::atomic_rename_retry(&part, dest)
                                 .map_err(|e| format!("rename {}: {e}", dest.display()))?;
                             return Ok(HttpFileOutcome {
                                 verified: true,
@@ -1589,7 +1643,7 @@ pub fn download_file_http_sized(
             if actual.eq_ignore_ascii_case(expected_sha256)
                 && expected_size.map(|sz| sz == existing_len).unwrap_or(true)
             {
-                std::fs::rename(&part, dest)
+                crate::util::atomic_rename_retry(&part, dest)
                     .map_err(|e| format!("rename {}: {e}", dest.display()))?;
                 return Ok(HttpFileOutcome {
                     verified: true,
@@ -1710,7 +1764,8 @@ pub fn download_file_http_sized(
 
     let actual = hex::encode(hasher.finalize());
     if actual == expected_sha256.to_lowercase() {
-        std::fs::rename(&part, dest).map_err(|e| format!("rename to {}: {e}", dest.display()))?;
+        crate::util::atomic_rename_retry(&part, dest)
+            .map_err(|e| format!("rename to {}: {e}", dest.display()))?;
         if show_progress {
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let rate = (total_size.saturating_sub(start_bytes)) as f64 / elapsed;
@@ -1858,6 +1913,7 @@ fn pick_gguf_file(
 struct RuntimePlan {
     runtime: String,
     bin: String,
+    resolved_bin: PathBuf,
     args: Vec<String>,
     entrypoint: String,
     endpoint: Option<String>,
@@ -1865,28 +1921,105 @@ struct RuntimePlan {
     ollama_modelfile_path: Option<PathBuf>,
 }
 
-/// `which`-style PATH presence check (run.ts:78-82).
-fn has_bin(bin: &str) -> bool {
-    let path = std::env::var("PATH").unwrap_or_default();
-    path.split(':').any(|dir| {
-        if dir.is_empty() {
-            return false;
-        }
-        let cand = Path::new(dir).join(bin);
+/// Cross-platform `which`-style executable lookup using `std::env::split_paths`
+/// (supports `;` + `PATHEXT` + `%LOCALAPPDATA%\Programs\Ollama\ollama.exe` on Windows).
+pub fn find_bin(bin: &str) -> Option<PathBuf> {
+    if bin.is_empty() {
+        return None;
+    }
+    let is_exec = |cand: &Path| -> bool {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&cand)
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            std::fs::metadata(cand)
+                .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
                 .unwrap_or(false)
         }
         #[cfg(not(unix))]
         {
-            std::fs::metadata(&cand)
-                .map(|m| m.is_file())
-                .unwrap_or(false)
+            std::fs::metadata(cand).map(|m| m.is_file()).unwrap_or(false)
         }
-    })
+    };
+
+    #[cfg(windows)]
+    let win_exts: Vec<String> = {
+        let raw = std::env::var("PATHEXT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        raw.split(';')
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty())
+            .map(|e| {
+                if e.starts_with('.') {
+                    e.to_string()
+                } else {
+                    format!(".{e}")
+                }
+            })
+            .collect()
+    };
+
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                if Path::new(bin).extension().is_some() {
+                    let exact = dir.join(bin);
+                    if is_exec(&exact) {
+                        return Some(exact);
+                    }
+                }
+                for ext in &win_exts {
+                    let cand = dir.join(format!("{bin}{ext}"));
+                    if is_exec(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let cand = dir.join(bin);
+                if is_exec(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if bin.eq_ignore_ascii_case("ollama") || bin.eq_ignore_ascii_case("ollama.exe") {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let fallback = PathBuf::from(local)
+                .join("Programs")
+                .join("Ollama")
+                .join("ollama.exe");
+            if is_exec(&fallback) {
+                return Some(fallback);
+            }
+        }
+    }
+
+    None
+}
+
+/// `which`-style PATH presence check (run.ts:78-82).
+fn has_bin(bin: &str) -> bool {
+    find_bin(bin).is_some()
+}
+
+fn spawn_runtime_status(
+    resolved_bin: &Path,
+    args: &[String],
+    cwd: &Path,
+) -> std::io::Result<std::process::ExitStatus> {
+    std::process::Command::new(resolved_bin)
+        .args(args)
+        .current_dir(cwd)
+        .status()
 }
 
 /// ollama model slug (run.ts:187).
@@ -1946,9 +2079,11 @@ fn plan_runtime(
             sanitize_slug(&ev.model_id.to_lowercase()),
             ev.info_hash_hex.chars().take(8).collect::<String>()
         );
+        let resolved_bin = find_bin(rt).unwrap_or_else(|| PathBuf::from(rt));
         Some(RuntimePlan {
             runtime: rt.into(),
             bin: rt.into(),
+            resolved_bin,
             args,
             entrypoint: gguf_abs.to_string_lossy().to_string(),
             endpoint: if rt == "llama-server" {
@@ -1968,6 +2103,7 @@ fn plan_runtime(
     let make_mlx_plan = || RuntimePlan {
         runtime: "mlx-lm".into(),
         bin: "mlx_lm.server".into(),
+        resolved_bin: find_bin("mlx_lm.server").unwrap_or_else(|| PathBuf::from("mlx_lm.server")),
         args: vec![
             "--model".into(),
             model_dir.to_string_lossy().to_string(),
@@ -1985,6 +2121,7 @@ fn plan_runtime(
     let make_vllm_plan = || RuntimePlan {
         runtime: "vllm".into(),
         bin: "vllm".into(),
+        resolved_bin: find_bin("vllm").unwrap_or_else(|| PathBuf::from("vllm")),
         args: vec![
             "serve".into(),
             model_dir.to_string_lossy().to_string(),
@@ -2042,10 +2179,17 @@ fn plan_runtime(
         return Ok((
             None,
             kind,
-            vec![
-                "brew install llama.cpp   # provides llama-server & llama-cli".into(),
-                "https://ollama.com/download   # alternative GGUF runtime".into(),
-            ],
+            if cfg!(windows) {
+                vec![
+                    "winget install ggml.llamacpp   # provides llama-server & llama-cli".into(),
+                    "winget install Ollama.Ollama   # alternative GGUF runtime (https://ollama.com/download)".into(),
+                ]
+            } else {
+                vec![
+                    "brew install llama.cpp   # provides llama-server & llama-cli".into(),
+                    "https://ollama.com/download   # alternative GGUF runtime".into(),
+                ]
+            },
         ));
     }
 
@@ -2359,17 +2503,10 @@ pub fn run_model_with_args(
     };
     let model_dir = match input.dir.as_deref().filter(|d| !d.is_empty()) {
         Some(d) => PathBuf::from(d),
-        None => {
-            let xdg = std::env::var("XDG_DATA_HOME")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| std::env::var("HOME").ok().map(|h| format!("{h}/.local/share")))
-                .unwrap_or_else(|| ".".to_string());
-            Path::new(&xdg)
-                .join("nostrface")
-                .join("models")
-                .join(cache_leaf)
-        }
+        None => crate::util::user_data_dir(None)
+            .join("nostrface")
+            .join("models")
+            .join(cache_leaf),
     };
 
     let (plan, kind, install_hints) = plan_runtime(&parsed_owned, &model_dir, input)?;
@@ -2526,10 +2663,13 @@ pub fn run_model_with_args(
             );
             std::fs::write(mf, format!("FROM {quoted_ep}\n"))
                 .map_err(|e| format!("run: write Modelfile: {e}"))?;
-            let rc = std::process::Command::new("ollama")
-                .args(["create", &name, "-f", &mf.to_string_lossy()])
-                .current_dir(&model_dir)
-                .status()
+            let create_args = vec![
+                "create".to_string(),
+                name,
+                "-f".to_string(),
+                mf.to_string_lossy().to_string(),
+            ];
+            let rc = spawn_runtime_status(&plan.resolved_bin, &create_args, &model_dir)
                 .map_err(|e| format!("run: spawn ollama: {e}"))?
                 .code()
                 .unwrap_or(130);
@@ -2567,10 +2707,80 @@ pub fn run_model_with_args(
 
     // Launch the runtime with inherited stdio and cwd=modelDir (run.ts:549-569);
     // a signal-killed child reports 130 (run.ts:342).
-    let status = std::process::Command::new(&plan.bin)
-        .args(&plan.args)
-        .current_dir(&model_dir)
-        .status()
+    let status = spawn_runtime_status(&plan.resolved_bin, &plan.args, &model_dir)
         .map_err(|e| format!("run: spawn {}: {e}", plan.bin))?;
     Ok(status.code().unwrap_or(130))
+}
+
+#[cfg(test)]
+mod safe_join_tests {
+    use super::*;
+
+    #[test]
+    fn safe_join_blocks_win32_ntfs_and_traversal_hazards() {
+        let base = std::env::temp_dir().join("nf-safe-join");
+        let rejected = [
+            "",
+            "C:foo",
+            "d:sub/weights.gguf",
+            "/foo/bar",
+            "foo/bar/",
+            "foo//bar",
+            "sub\\weights.bin",
+            "\\weights.bin",
+            "model.gguf:ads",
+            "sub/model.gguf:$DATA",
+            "NUL.gguf",
+            "nul.txt",
+            "NUL .gguf",
+            "CON",
+            "con",
+            "PRN.bin",
+            "AUX.safetensors",
+            "COM1",
+            "com9.gguf",
+            "LPT1.bin",
+            "lpt9",
+            "sub/CON.gguf",
+            "trailing.",
+            "sub/trailing.",
+            "trailing ",
+            "sub/trailing ",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "bad<name.gguf",
+            "bad>name.gguf",
+            "bad\"name.gguf",
+            "bad|name.gguf",
+            "bad?name.gguf",
+            "bad*name.gguf",
+            "ctrl\x00byte.gguf",
+            "ctrl\x1fbyte.gguf",
+            "ctrl\nbyte.gguf",
+        ];
+        for bad in rejected {
+            assert!(
+                safe_join(&base, bad).is_none(),
+                "safe_join must reject {bad:?}"
+            );
+        }
+
+        // Valid relative POSIX paths (including leading-dot .gitattributes & normal COM10/CONSOLE stems)
+        for good in [
+            "model.gguf",
+            "weights/model-q4_k_m.gguf",
+            ".gitattributes",
+            "CONSOLE.md",
+            "COM10.bin",
+            "LPT10.bin",
+            "config.v2.json",
+        ] {
+            assert!(
+                safe_join(&base, good).is_some(),
+                "safe_join must allow {good:?}"
+            );
+        }
+    }
 }

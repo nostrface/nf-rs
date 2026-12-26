@@ -57,7 +57,7 @@ pub fn run_publish(
     if !path.exists() {
         return Err(format!("publish: directory not found: {dir}").into());
     }
-    let root = path.canonicalize()?;
+    let root = crate::util::clean_canonicalize(path)?;
 
     // cli.ts:203-207 — upstream metadata for --from-hf; offline-safe via
     // NF_HF_FIXTURE exactly like hf_import.rs:16-62.
@@ -81,37 +81,72 @@ pub fn run_publish(
             .map(|m| m.repo_type == nf_core::hf::HfRepoType::Dataset)
             .unwrap_or(false);
 
-    // collect files recursively in deterministic sorted POSIX relative-path order (skipping dotfiles/.git)
-    fn walk_publish_dir(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, std::path::PathBuf, u64)>) -> std::io::Result<()> {
+    // collect files recursively in deterministic sorted POSIX relative-path order
+    // (following symlinks safely with loop protection; skipping dotfiles/.git/OS junk
+    // while preserving `.gitattributes` for Packing Standard v1.1 parity)
+    fn walk_publish_dir(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        ancestors: &mut std::collections::HashSet<std::path::PathBuf>,
+        out: &mut Vec<(String, std::path::PathBuf, u64)>,
+    ) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let fname = entry.file_name();
             let fname_str = fname.to_string_lossy();
-            if fname_str.starts_with('.') || fname_str == "__pycache__" {
+            let fname_lower = fname_str.to_ascii_lowercase();
+            if fname_str != ".gitattributes"
+                && (fname_str.starts_with('.')
+                    || fname_str == "__pycache__"
+                    || fname_lower == "desktop.ini"
+                    || fname_lower == "thumbs.db")
+            {
                 continue;
             }
             let p = entry.path();
-            let ft = entry.file_type()?;
-            if ft.is_dir() {
-                walk_publish_dir(base, &p, out)?;
-            } else if ft.is_file() {
-                let len = entry.metadata()?.len();
+            let meta = match std::fs::metadata(&p) {
+                Ok(m) => m,
+                Err(_) if entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if meta.is_dir() {
+                if let Ok(canon) = std::fs::canonicalize(&p) {
+                    if !ancestors.insert(canon.clone()) {
+                        continue;
+                    }
+                    walk_publish_dir(base, &p, ancestors, out)?;
+                    ancestors.remove(&canon);
+                }
+            } else if meta.is_file() {
                 let rel = p
                     .strip_prefix(base)
                     .unwrap_or(&p)
                     .components()
-                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(os) => Some(os.to_string_lossy().to_string()),
+                        _ => None,
+                    })
                     .collect::<Vec<_>>()
                     .join("/");
-                out.push((rel, p, len));
+                if rel.is_empty() || nf_core::oap::should_exclude_oap_path(&rel) {
+                    continue;
+                }
+                out.push((rel, p, meta.len()));
             }
         }
         Ok(())
     }
 
     let mut discovered: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
-    walk_publish_dir(&root, &root, &mut discovered)?;
-    discovered.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut ancestors: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    if let Ok(canon_root) = std::fs::canonicalize(&root) {
+        ancestors.insert(canon_root);
+    }
+    walk_publish_dir(&root, &root, &mut ancestors, &mut discovered)?;
+    discovered.sort_by(|a, b| nf_core::hybrid::compare_torrent_paths(&a.0, &b.0));
 
     let mut files: Vec<nf_core::hybrid::HybridFileSource> = Vec::new();
     let mut total_size = 0u64;
@@ -189,11 +224,9 @@ pub fn run_publish(
         }
     }
 
-    // publish.ts: name = path.basename(root); torrent uses the same name
-    let name = root
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| model_id.clone());
+    // publish.ts: name = path.basename(root); sanitize drive-root fallback (e.g. `C:\`)
+    // so `model_id` ("org/name") never passes `/` or `:` into create_hybrid_torrent.
+    let name = derive_publish_torrent_name(&root, &model_id);
 
     let options = nf_core::hybrid::HybridTorrentOptions {
         name: name.clone(),
@@ -550,4 +583,47 @@ then re-run: ow publish <dir> --id {from_hf} --from-hf {from_hf}{dataset_suffix}
     }
     write_json_pretty(out, &result);
     Ok(0)
+}
+
+pub fn derive_publish_torrent_name(root: &Path, model_id: &str) -> String {
+    let valid = |s: &str| -> bool {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains('/')
+            && !s.contains('\\')
+            && !s.contains(':')
+    };
+    root.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| valid(s))
+        .unwrap_or_else(|| {
+            model_id
+                .rsplit('/')
+                .next()
+                .filter(|s| valid(s))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| crate::pledge::sanitize_model_folder(model_id))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_publish_torrent_name_sanitizes_drive_root_fallback() {
+        assert_eq!(
+            derive_publish_torrent_name(Path::new("/"), "Qwen/Qwen2.5-7B-GGUF"),
+            "Qwen2.5-7B-GGUF"
+        );
+        assert_eq!(
+            derive_publish_torrent_name(Path::new("/models/qwen-local"), "Qwen/Qwen2.5-7B-GGUF"),
+            "qwen-local"
+        );
+        assert_eq!(
+            derive_publish_torrent_name(Path::new("/"), "org/bad:name"),
+            "org_bad_name"
+        );
+    }
 }

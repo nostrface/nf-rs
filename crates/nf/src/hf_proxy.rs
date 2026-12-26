@@ -90,19 +90,17 @@ impl Default for HfProxyOptions {
 }
 
 pub fn default_hf_proxy_cache_dir() -> PathBuf {
-    let base = std::env::var("XDG_CACHE_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .ok()
-                .map(|h| PathBuf::from(h).join(".cache"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("nostrface").join("hf-proxy")
+    crate::util::user_cache_dir(None)
+        .join("nostrface")
+        .join("hf-proxy")
+}
+
+pub fn hf_endpoint_usage_hint(url: &str, is_windows: bool) -> String {
+    if is_windows {
+        format!("$env:HF_ENDPOINT=\"{url}\"")
+    } else {
+        format!("export HF_ENDPOINT={url}")
+    }
 }
 
 fn is_loopback_bind(host: &str) -> bool {
@@ -976,7 +974,10 @@ pub fn run_hf_proxy_server(
     banner.insert("p2p".into(), json!(opts.p2p));
     banner.insert("upstreamFallback".into(), json!(opts.upstream_fallback));
     banner.insert("relays".into(), json!(opts.relays));
-    banner.insert("usage".into(), json!(format!("export HF_ENDPOINT={}", handle.url)));
+    banner.insert(
+        "usage".into(),
+        json!(hf_endpoint_usage_hint(&handle.url, cfg!(windows))),
+    );
     write_json_pretty(out, &Value::Object(banner));
     let _ = out.flush();
 

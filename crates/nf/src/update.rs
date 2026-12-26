@@ -100,11 +100,12 @@ pub fn cache_path() -> Option<PathBuf> {
             return Some(PathBuf::from(t).join("nostrface").join("update-check.json"));
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let t = home.trim();
-        if !t.is_empty() {
-            return Some(PathBuf::from(t).join(".cache").join("nostrface").join("update-check.json"));
-        }
+    if let Some(home) = crate::util::user_home_dir() {
+        return Some(
+            home.join(".cache")
+                .join("nostrface")
+                .join("update-check.json"),
+        );
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let t = local.trim();
@@ -134,7 +135,7 @@ fn write_cache(path: &Path, cache: &CacheFile) {
     if let Ok(bytes) = serde_json::to_vec(cache) {
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
         if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+            let _ = crate::util::atomic_rename_retry(&tmp, path);
         }
     }
 }
@@ -335,10 +336,11 @@ pub fn upgrade(opts: UpgradeOptions) -> Result<serde_json::Value, String> {
     };
 
     let exec_path = match opts.exec_path {
-        Some(p) => p,
+        Some(p) => crate::util::strip_verbatim_prefix(p),
         None => {
             let cur = std::env::current_exe().map_err(|e| format!("locate executable: {e}"))?;
-            std::fs::canonicalize(&cur).unwrap_or(cur)
+            crate::util::clean_canonicalize(&cur)
+                .unwrap_or_else(|_| crate::util::strip_verbatim_prefix(cur))
         }
     };
 
@@ -474,11 +476,17 @@ pub fn upgrade(opts: UpgradeOptions) -> Result<serde_json::Value, String> {
                 return Err(format!("tar extract failed with status {status}"));
             }
         } else {
+            let zip_clean = crate::util::strip_verbatim_prefix(archive_path.clone());
+            let dst_clean = crate::util::strip_verbatim_prefix(extract_dir.clone());
             let status = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", "Expand-Archive", "-Force", "-Path"])
-                .arg(&archive_path)
-                .arg("-DestinationPath")
-                .arg(&extract_dir)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Expand-Archive -Force -LiteralPath $env:NF_UPGRADE_ZIP -DestinationPath $env:NF_UPGRADE_DST",
+                ])
+                .env("NF_UPGRADE_ZIP", &zip_clean)
+                .env("NF_UPGRADE_DST", &dst_clean)
                 .status()
                 .map_err(|e| format!("run Expand-Archive: {e}"))?;
             if !status.success() {
@@ -496,18 +504,7 @@ pub fn upgrade(opts: UpgradeOptions) -> Result<serde_json::Value, String> {
             let _ = std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755));
         }
 
-        #[cfg(windows)]
-        {
-            let old_path = exec_path.with_extension("exe.old");
-            let _ = std::fs::remove_file(&old_path);
-            if exec_path.exists() {
-                std::fs::rename(&exec_path, &old_path)
-                    .map_err(|e| format!("backup old binary: {e}"))?;
-            }
-        }
-
-        std::fs::rename(&extracted, &exec_path)
-            .map_err(|e| format!("replace {}: {e}", exec_path.display()))?;
+        replace_executable_with_rollback(&extracted, &exec_path, cfg!(windows))?;
         Ok(actual_hash)
     })();
 
@@ -527,9 +524,56 @@ pub fn upgrade(opts: UpgradeOptions) -> Result<serde_json::Value, String> {
     }))
 }
 
+fn replace_executable_with_rollback(
+    extracted: &Path,
+    exec_path: &Path,
+    backup_first: bool,
+) -> Result<(), String> {
+    if backup_first {
+        let old_path = exec_path.with_extension("exe.old");
+        let _ = std::fs::remove_file(&old_path);
+        let backed_up = if exec_path.exists() {
+            crate::util::atomic_rename_retry(exec_path, &old_path)
+                .map_err(|e| format!("backup old binary: {e}"))?;
+            true
+        } else {
+            false
+        };
+        if let Err(e) = crate::util::atomic_rename_retry(extracted, exec_path) {
+            if backed_up {
+                let _ = std::fs::rename(&old_path, exec_path);
+            }
+            return Err(format!("replace {}: {e}", exec_path.display()));
+        }
+        Ok(())
+    } else {
+        crate::util::atomic_rename_retry(extracted, exec_path)
+            .map_err(|e| format!("replace {}: {e}", exec_path.display()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_backup_replace_rolls_back_on_rename_failure() {
+        let dir = std::env::temp_dir().join(format!("nf-upgrade-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exec_path = dir.join("nf.exe");
+        std::fs::write(&exec_path, b"original-nf-binary").unwrap();
+        let missing_extracted = dir.join("nonexistent-new-nf.exe");
+
+        let err = replace_executable_with_rollback(&missing_extracted, &exec_path, true)
+            .expect_err("replace must fail when extracted binary is missing");
+        assert!(err.contains("replace"), "{err}");
+        assert_eq!(
+            std::fs::read(&exec_path).expect("original binary restored by rollback"),
+            b"original-nf-binary"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn semver_ordering() {

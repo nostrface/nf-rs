@@ -818,7 +818,7 @@ fn pledge_suggested_disk_budget_cap() {
     assert_eq!(nf::pledge::suggested_disk_budget(Some(100 * GIB)), 40 * GIB);
     assert_eq!(nf::pledge::suggested_disk_budget(Some(1 * GIB)), 5 * GIB); // floor
     assert_eq!(nf::pledge::suggested_disk_budget(Some(119 * GIB)), 47 * GIB); // floor(47.6)
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         // free_disk_bytes resolves to the nearest existing ancestor
         let dir = temp_dir("pledge-statfs");
@@ -836,11 +836,15 @@ fn pledge_suggested_disk_budget_cap() {
 fn pledge_default_dir_docker_check() {
     // goal #7873 (gap b): Docker /data default-dir detection (HOME=/home/node)
     let dir = temp_dir("pledge-docker");
+    let prev_home = std::env::var_os("HOME");
     std::env::set_var("HOME", "/home/node");
     let docker = nf::pledge::default_pledge_dir_with(None, &dir);
     std::env::set_var("HOME", dir.to_string_lossy().to_string());
     let plain = nf::pledge::default_pledge_dir_with(None, &dir);
-    std::env::remove_var("HOME");
+    match prev_home {
+        Some(h) => std::env::set_var("HOME", h),
+        None => std::env::remove_var("HOME"),
+    }
     assert_eq!(docker, dir.join("models"), "docker branch returns <marker>/models");
     assert_ne!(plain, dir.join("models"), "non-docker branch unchanged");
     assert!(plain.ends_with("nostrface/seeded"), "non-docker path: {}", plain.display());

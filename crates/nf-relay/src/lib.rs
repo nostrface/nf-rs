@@ -82,6 +82,9 @@ impl RelayHandle {
     }
 
     pub async fn close(mut self) {
+        self.state
+            .shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -92,7 +95,18 @@ impl RelayHandle {
                 .is_err()
             {
                 jh.abort();
+                let _ = jh.await;
             }
+        }
+        let bg: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self.state.bg_tasks.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for h in &bg {
+            h.abort();
+        }
+        for mut h in bg {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut h).await;
         }
     }
 }
@@ -171,6 +185,8 @@ pub async fn start_relay(cfg: RelayConfig) -> Result<RelayHandle, String> {
         trusted_scrapers: trusted,
         broadcast_tx,
         conns_by_ip: Mutex::new(HashMap::new()),
+        shutting_down: std::sync::atomic::AtomicBool::new(false),
+        bg_tasks: Mutex::new(Vec::new()),
     });
 
     // Pre-warm HTTP views once at boot so the very first `/catalog-index.json` request responds in <1ms

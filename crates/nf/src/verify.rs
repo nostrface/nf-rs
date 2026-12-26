@@ -33,7 +33,7 @@ pub fn run_verify(event_file: &str, dir: &str, out: &mut dyn Write) -> Res<i32> 
             return Ok(2);
         }
     };
-    let root = std::fs::canonicalize(dir)
+    let root = crate::util::clean_canonicalize(std::path::Path::new(dir))
         .map_err(|e| format!("resolve dir {dir}: {e}"))?;
     for f in &parsed.files {
         if crate::download::safe_join(&root, &f.name).is_none() {

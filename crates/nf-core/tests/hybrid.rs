@@ -258,6 +258,36 @@ fn rejects_bad_input() {
     })
     .unwrap_err();
     assert!(err.contains("both a file and a directory"), "{err}");
+
+    for bad_path in ["sub\\weights.bin", "C:foo", "model.gguf:ads"] {
+        let err = create_hybrid_torrent(&HybridTorrentOptions {
+            name: "x".into(),
+            piece_length: 16384,
+            files: vec![HybridFileSource {
+                path: bad_path.into(),
+                source: FileSource::Bytes(vec![0; 1]),
+                length: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("invalid file path"), "must reject {bad_path}: {err}");
+    }
+
+    for bad_name in ["org\\repo", "C:repo", "org/repo", ".."] {
+        let err = create_hybrid_torrent(&HybridTorrentOptions {
+            name: bad_name.into(),
+            piece_length: 16384,
+            files: vec![HybridFileSource {
+                path: "a".into(),
+                source: FileSource::Bytes(vec![0; 1]),
+                length: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("invalid name"), "must reject {bad_name}: {err}");
+    }
 }
 
 #[test]

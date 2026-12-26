@@ -374,3 +374,66 @@ fn publish_without_id_or_from_hf_exits_1() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["ok"], false);
 }
+
+#[test]
+fn publish_follows_symlinks_guards_loops_and_excludes_windows_junk() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let dir = temp_dir("symlink-junk");
+    let _ = std::fs::remove_dir_all(&dir);
+    let blobs = dir.join("blobs");
+    let model_dir = dir.join("pack");
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::create_dir_all(model_dir.join("weights")).unwrap();
+
+    let weight_bytes = b"deterministic-symlinked-weights";
+    let blob_file = blobs.join("sha256-blob");
+    std::fs::write(&blob_file, weight_bytes).unwrap();
+
+    let linked_weight = model_dir.join("weights").join("model.safetensors");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&blob_file, &linked_weight).unwrap();
+        // Directory symlink cycle pointing back to model_dir must not infinite-loop
+        std::os::unix::fs::symlink(&model_dir, model_dir.join("weights").join("cycle")).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(&blob_file, &linked_weight)
+            .or_else(|_| std::fs::hard_link(&blob_file, &linked_weight))
+            .unwrap();
+    }
+
+    // Windows & macOS junk files must be excluded; .gitattributes must be preserved
+    std::fs::write(model_dir.join("desktop.ini"), b"junk").unwrap();
+    std::fs::write(model_dir.join("weights").join("THUMBS.DB"), b"junk").unwrap();
+    std::fs::write(model_dir.join(".DS_Store"), b"junk").unwrap();
+    std::fs::write(model_dir.join(".gitattributes"), b"*.safetensors filter=lfs\n").unwrap();
+
+    let t = MockTransport::empty();
+    let (code, out) = run(
+        &[
+            "publish",
+            model_dir.to_str().unwrap(),
+            "--id",
+            "acme/symlink-pack",
+            "--relay",
+            "ws://127.0.0.1:1",
+            "--nsec",
+            &fake_nsec(),
+        ],
+        &t,
+    );
+    assert_eq!(code, 0, "publish with symlinked weights must exit 0: {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let file_names: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        file_names,
+        vec![".gitattributes", "weights/model.safetensors"],
+        "must include symlinked weight + .gitattributes and exclude desktop.ini / THUMBS.DB / .DS_Store"
+    );
+}

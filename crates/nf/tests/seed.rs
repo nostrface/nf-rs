@@ -328,7 +328,12 @@ fn seed_refuses_tampered_local_files() {
         err.contains("piece(s) missing or corrupt in") && err.contains("refusing to seed partial data"),
         "tamper error shape expected:\n{err}"
     );
-    assert!(err.contains(store.to_str().unwrap()), "error carries <dir>:\n{err}");
+    let canonical_store = nf::util::clean_canonicalize(&store).expect("canonicalize store");
+    assert!(
+        err.contains(canonical_store.to_str().unwrap()),
+        "error carries <dir> (want {}):\n{err}",
+        canonical_store.display()
+    );
 }
 
 // ---- seed_emits_seeding_and_seeded_json_keys ----

@@ -42,6 +42,20 @@ pub struct AppState {
     pub trusted_scrapers: HashSet<String>,
     pub broadcast_tx: broadcast::Sender<BroadcastEvent>,
     pub conns_by_ip: Mutex<HashMap<String, usize>>,
+    pub shutting_down: std::sync::atomic::AtomicBool,
+    pub bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl AppState {
+    pub fn track_bg_task(&self, handle: tokio::task::JoinHandle<()>) {
+        if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+            handle.abort();
+            return;
+        }
+        let mut guard = self.bg_tasks.lock().unwrap();
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -92,16 +106,29 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 }
 
 fn get_views_swr(state: &Arc<AppState>) -> Arc<BuiltViews> {
+    if state.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+        return state.views.get_swr(|_| {}, &state.hf_metrics);
+    }
+    let st_outer = state.clone();
     let st = state.clone();
     state.views.get_swr(
         move |mut delay| {
-            tokio::spawn(async move {
+            let jh = tokio::spawn(async move {
                 loop {
+                    if st.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
+                    if st.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     let st_iter = st.clone();
                     let needs_followup = tokio::task::spawn_blocking(move || {
+                        if st_iter.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                            return false;
+                        }
                         st_iter
                             .views
                             .run_background_revalidate(&st_iter.store, &st_iter.hf_metrics)
@@ -114,6 +141,7 @@ fn get_views_swr(state: &Arc<AppState>) -> Arc<BuiltViews> {
                     delay = Duration::from_millis(1500);
                 }
             });
+            st_outer.track_bg_task(jh);
         },
         &state.hf_metrics,
     )
@@ -724,7 +752,10 @@ async fn handle_nip01_text(
             let st = state.clone();
             let sub_id_owned = sub_id.to_string();
             let tx = out_tx.clone();
-            tokio::spawn(async move {
+            let jh = tokio::spawn(async move {
+                if st.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 let st_q = st.clone();
                 let matched = tokio::task::spawn_blocking(move || {
                     st_q.store.query_req_filters(&filters, &st_q.trusted_scrapers)
@@ -742,6 +773,7 @@ async fn handle_nip01_text(
                 }
                 let _ = tx.send(format!("[\"EOSE\",{sid_json}]")).await;
             });
+            state.track_bg_task(jh);
         }
         "CLOSE" => {
             if let Some(sub_id) = arr.get(1).and_then(|v| v.as_str()) {

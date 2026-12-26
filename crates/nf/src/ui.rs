@@ -657,9 +657,7 @@ impl UiState {
         let (stored_events, stored_archives) = if let Some(ref h) = guard.handle {
             h.counts()
         } else if guard.db_path.exists() {
-            nf_relay::store::RelayStore::open(Some(&guard.db_path), None)
-                .map(|s| s.counts())
-                .unwrap_or((0, 0))
+            nf_relay::store::RelayStore::read_only_counts(&guard.db_path).unwrap_or((0, 0))
         } else {
             (0, 0)
         };
@@ -943,19 +941,7 @@ enum StatsFetchResult {
 }
 
 fn stats_cache_paths() -> (PathBuf, PathBuf) {
-    let base = std::env::var("XDG_CACHE_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .ok()
-                .map(|h| PathBuf::from(h).join(".cache"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("nostrface");
+    let dir = crate::util::user_cache_dir(None).join("nostrface");
     (dir.join("stats.json"), dir.join("stats.meta.json"))
 }
 
@@ -1126,12 +1112,20 @@ fn list_local_models(dir: &Path) -> Vec<Value> {
 }
 
 pub fn open_browser(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        || trimmed.bytes().any(|b| b <= 0x1F || b == 0x7F)
+    {
+        return;
+    }
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(url).spawn();
+    let _ = Command::new("open").arg(trimmed).spawn();
     #[cfg(target_os = "linux")]
-    let _ = Command::new("xdg-open").arg(url).spawn();
+    let _ = Command::new("xdg-open").arg(trimmed).spawn();
     #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd").args(["/C", "start", url]).spawn();
+    let _ = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", trimmed])
+        .spawn();
 }
 
 fn write_http(
@@ -1335,6 +1329,7 @@ pub fn try_handle_ui_request(
 
             let payload = json!({
                 "ok": true,
+                "os": std::env::consts::OS,
                 "endpoint": ui.endpoint,
                 "relays": ui.current_relays(),
                 "defaultRelays": crate::util::DEFAULT_CLI_RELAYS,
@@ -2377,16 +2372,22 @@ pub fn try_handle_ui_request(
 
 fn find_ollama_blob_by_sha(roots: &[crate::cross_seed::ScanRoot], sha256: &str) -> Option<PathBuf> {
     let want_dash = format!("sha256-{sha256}");
+    #[cfg(not(windows))]
     let want_colon = format!("sha256:{sha256}");
     for root in roots {
         if root.kind != "ollama" {
             continue;
         }
         let base = Path::new(&root.dir);
-        for cand in [&want_dash, &want_colon] {
-            let p = base.join(cand);
-            if p.is_file() {
-                return Some(p);
+        let p_dash = base.join(&want_dash);
+        if p_dash.is_file() {
+            return Some(p_dash);
+        }
+        #[cfg(not(windows))]
+        {
+            let p_colon = base.join(&want_colon);
+            if p_colon.is_file() {
+                return Some(p_colon);
             }
         }
     }
@@ -2428,8 +2429,12 @@ fn publish_and_seed_ollama_blob(
     if link_path.exists() || std::fs::symlink_metadata(&link_path).is_ok() {
         let _ = std::fs::remove_file(&link_path);
     }
-    create_symlink_or_hardlink(blob_path, &link_path)
-        .map_err(|e| format!("Failed to link Ollama blob: {e}"))?;
+    create_symlink_or_hardlink(blob_path, &link_path).map_err(|e| {
+        format!(
+            "Failed to link Ollama blob: {}",
+            crate::util::format_cross_drive_link_error(blob_path, &link_path, &e)
+        )
+    })?;
 
     let file_size = std::fs::metadata(&link_path)
         .map_err(|e| format!("Failed to stat blob: {e}"))?
@@ -2685,7 +2690,7 @@ fn discover_ollama_models(
         let Some(manifests_dir) = Path::new(&root.dir).parent().map(|p| p.join("manifests")) else {
             continue;
         };
-        let resolved = std::fs::canonicalize(&manifests_dir).unwrap_or(manifests_dir);
+        let resolved = crate::util::clean_canonicalize(&manifests_dir).unwrap_or(manifests_dir);
         if !resolved.is_dir() || !visited_dirs.insert(resolved.clone()) {
             continue;
         }

@@ -45,14 +45,9 @@ pub fn resolve_publisher_key_path(explicit: Option<&str>) -> Res<PathBuf> {
             return Ok(PathBuf::from(trimmed).join(DEFAULT_KEY_NAME));
         }
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|_| "claim: could not determine home directory; pass --key-file <path>".to_string())?;
-    let trimmed = home.trim();
-    if trimmed.is_empty() {
-        return Err("claim: could not determine home directory; pass --key-file <path>".into());
-    }
-    Ok(PathBuf::from(trimmed)
+    let home = crate::util::user_home_dir()
+        .ok_or_else(|| "claim: could not determine home directory; pass --key-file <path>".to_string())?;
+    Ok(home
         .join(".config")
         .join("nostrface")
         .join(DEFAULT_KEY_NAME))

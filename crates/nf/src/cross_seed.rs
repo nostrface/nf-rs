@@ -65,27 +65,40 @@ pub fn discover_default_model_dirs() -> Vec<String> {
 }
 
 pub fn discover_default_scan_roots() -> Vec<ScanRoot> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let xdg_cache = std::env::var("XDG_CACHE_HOME")
+    let home_opt = crate::util::user_home_dir();
+    let xdg_cache_opt = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(&home).join(".cache"));
+        .or_else(|| home_opt.as_ref().map(|h| h.join(".cache")));
 
     let mut candidates: Vec<ScanRoot> = Vec::new();
-    let hf = std::env::var("HF_HUB_CACHE")
-        .map(PathBuf::from)
+    let hf_opt = std::env::var("HF_HUB_CACHE")
         .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
         .or_else(|| {
             std::env::var("HF_HOME")
                 .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
                 .map(|h| PathBuf::from(h).join("hub"))
         })
-        .unwrap_or_else(|| xdg_cache.join("huggingface").join("hub"));
-    candidates.push(ScanRoot {
-        kind: "huggingface".into(),
-        dir: hf.to_string_lossy().to_string(),
-    });
+        .or_else(|| xdg_cache_opt.as_ref().map(|c| c.join("huggingface").join("hub")));
+    if let Some(hf) = hf_opt {
+        candidates.push(ScanRoot {
+            kind: "huggingface".into(),
+            dir: hf.to_string_lossy().to_string(),
+        });
+    }
 
-    if let Some(models) = std::env::var("OLLAMA_MODELS").ok() {
+    if let Some(models) = std::env::var("OLLAMA_MODELS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         candidates.push(ScanRoot {
             kind: "ollama".into(),
             dir: PathBuf::from(models)
@@ -94,54 +107,68 @@ pub fn discover_default_scan_roots() -> Vec<ScanRoot> {
                 .to_string(),
         });
     }
-    candidates.push(ScanRoot {
-        kind: "ollama".into(),
-        dir: Path::new(&home)
-            .join(".ollama")
-            .join("models")
-            .join("blobs")
-            .to_string_lossy()
-            .to_string(),
-    });
+    if let Some(ref home) = home_opt {
+        candidates.push(ScanRoot {
+            kind: "ollama".into(),
+            dir: home
+                .join(".ollama")
+                .join("models")
+                .join("blobs")
+                .to_string_lossy()
+                .to_string(),
+        });
+    }
+    #[cfg(not(windows))]
     candidates.push(ScanRoot {
         kind: "ollama".into(),
         dir: "/usr/share/ollama/.ollama/models/blobs".into(),
     });
 
-    candidates.push(ScanRoot {
-        kind: "lmstudio".into(),
-        dir: Path::new(&home)
-            .join(".lmstudio")
-            .join("models")
-            .to_string_lossy()
-            .to_string(),
-    });
-    candidates.push(ScanRoot {
-        kind: "lmstudio".into(),
-        dir: xdg_cache
-            .join("lm-studio")
-            .join("models")
-            .to_string_lossy()
-            .to_string(),
-    });
+    if let Some(ref home) = home_opt {
+        candidates.push(ScanRoot {
+            kind: "lmstudio".into(),
+            dir: home
+                .join(".lmstudio")
+                .join("models")
+                .to_string_lossy()
+                .to_string(),
+        });
+    }
+    if let Some(ref xdg_cache) = xdg_cache_opt {
+        candidates.push(ScanRoot {
+            kind: "lmstudio".into(),
+            dir: xdg_cache
+                .join("lm-studio")
+                .join("models")
+                .to_string_lossy()
+                .to_string(),
+        });
+    }
 
-    let ms_base = std::env::var("MODELSCOPE_CACHE")
+    let ms_base_opt = std::env::var("MODELSCOPE_CACHE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| xdg_cache.join("modelscope"));
-    candidates.push(ScanRoot {
-        kind: "modelscope".into(),
-        dir: ms_base.join("hub").to_string_lossy().to_string(),
-    });
+        .or_else(|| xdg_cache_opt.as_ref().map(|c| c.join("modelscope")));
+    if let Some(ms_base) = ms_base_opt {
+        candidates.push(ScanRoot {
+            kind: "modelscope".into(),
+            dir: ms_base.join("hub").to_string_lossy().to_string(),
+        });
+    }
 
     // OpenAgents model store
-    candidates.push(ScanRoot {
-        kind: "openagents".into(),
-        dir: Path::new(&home)
-            .join(".openagents")
-            .join("models")
-            .to_string_lossy()
-            .to_string(),
-    });
+    if let Some(ref home) = home_opt {
+        candidates.push(ScanRoot {
+            kind: "openagents".into(),
+            dir: home
+                .join(".openagents")
+                .join("models")
+                .to_string_lossy()
+                .to_string(),
+        });
+    }
 
     dedupe_existing(candidates)
 }
@@ -151,7 +178,7 @@ fn dedupe_existing(roots: Vec<ScanRoot>) -> Vec<ScanRoot> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for root in roots {
         let dir = Path::new(&root.dir);
-        let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let resolved = crate::util::clean_canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if !resolved.exists() || !seen.insert(resolved.clone()) {
             continue;
         }
@@ -171,7 +198,7 @@ pub fn build_scan_roots(input: &CrossSeedInput) -> Vec<ScanRoot> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let add = |root: ScanRoot, seen: &mut HashSet<PathBuf>, roots: &mut Vec<ScanRoot>| {
         let dir = Path::new(&root.dir);
-        let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let resolved = crate::util::clean_canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if !resolved.exists() || !seen.insert(resolved.clone()) {
             return;
         }
@@ -203,13 +230,7 @@ pub fn build_scan_roots(input: &CrossSeedInput) -> Vec<ScanRoot> {
 /// defaultStagingRoot (cross-seed.ts:113-116):
 /// `$XDG_DATA_HOME|~/.local/share/nostrface/cross-seed`.
 pub fn default_staging_root() -> String {
-    let xdg_data = std::env::var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|_| {
-            std::env::var("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
-        })
-        .unwrap_or_else(|_| PathBuf::from("."));
-    xdg_data
+    crate::util::user_data_dir(None)
         .join("nostrface")
         .join("cross-seed")
         .to_string_lossy()
@@ -447,7 +468,7 @@ fn walk_root(
     visited_inodes: &mut HashSet<String>,
     mut hash_cache: Option<&mut HashMap<String, String>>,
 ) {
-    let real = match std::fs::canonicalize(root) {
+    let real = match crate::util::clean_canonicalize(root) {
         Ok(r) => r,
         Err(_) => return,
     };
@@ -490,7 +511,7 @@ fn walk_root(
         let Some(want) = size_map.get(&meta.len()) else {
             continue;
         };
-        let target = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+        let target = crate::util::clean_canonicalize(&abs).unwrap_or_else(|_| abs.clone());
         // dedupe physical blobs by (dev, ino)
         let inode = file_inode_key(&meta, &target);
         if !visited_inodes.insert(inode) {
@@ -590,9 +611,9 @@ fn match_complete_swarms(
     matched
 }
 
-/// stageSymlinks (cross-seed.ts:374-403): symlink the matched blobs into
-/// `<stagingRoot>/<infohash>/<relative file name>`; refuse to overwrite
-/// non-symlink paths.
+/// stageSymlinks (cross-seed.ts:374-403): symlink (or hardlink fallback on
+/// Windows without Developer Mode) the matched blobs into the `nf`-managed
+/// `<stagingRoot>/<infohash>/<relative file name>` tree.
 fn stage_symlinks(
     staging_root: &Path,
     parsed: &nf_core::nip35::ParsedModelEvent,
@@ -602,14 +623,12 @@ fn stage_symlinks(
     std::fs::create_dir_all(&swarm_dir)
         .map_err(|e| format!("cross-seed: create staging dir: {e}"))?;
     for f in &parsed.files {
-        // reject unsafe relative names
-        let name = Path::new(&f.name);
-        if name.is_absolute() || name.components().any(|c| c.as_os_str() == "..") {
-            return Err(format!(
+        let link_path = crate::download::safe_join(&swarm_dir, &f.name).ok_or_else(|| {
+            format!(
                 "cross-seed: unsafe file name in event: {}",
                 f.name
-            ));
-        }
+            )
+        })?;
         let hash = f
             .sha256
             .as_ref()
@@ -617,25 +636,33 @@ fn stage_symlinks(
         let local = by_hash
             .get(&hash.to_lowercase())
             .ok_or_else(|| format!("cross-seed: missing matched file for {}", f.name))?;
-        let link_path = swarm_dir.join(name);
         if let Some(parent) = link_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cross-seed: create parent dir: {e}"))?;
         }
         match std::fs::symlink_metadata(&link_path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                let _ = std::fs::remove_file(&link_path);
+            Ok(m) if m.file_type().is_symlink() || m.file_type().is_file() => {
+                std::fs::remove_file(&link_path).map_err(|e| {
+                    format!(
+                        "cross-seed: remove existing staged entry {}: {e}",
+                        link_path.display()
+                    )
+                })?;
             }
             Ok(_) => {
                 return Err(format!(
-                    "cross-seed: refusing to overwrite non-symlink at {}",
+                    "cross-seed: refusing to overwrite directory at {}",
                     link_path.display()
                 ));
             }
             Err(_) => {}
         }
-        create_file_symlink(&local.abs_path, &link_path)
-            .map_err(|e| format!("cross-seed: symlink {}: {e}", link_path.display()))?;
+        create_file_symlink(&local.abs_path, &link_path).map_err(|e| {
+            format!(
+                "cross-seed: symlink {}",
+                crate::util::format_cross_drive_link_error(&local.abs_path, &link_path, &e)
+            )
+        })?;
     }
     Ok(swarm_dir)
 }
@@ -929,7 +956,10 @@ fn start_batch(
                 missing += 1;
                 continue;
             };
-            let path = item.staging_dir.join(&f.name);
+            let Some(path) = crate::download::safe_join(&item.staging_dir, &f.name) else {
+                missing += 1;
+                continue;
+            };
             match sha256_file(&path) {
                 Ok(d) if d == expected => {}
                 _ => missing += 1,
@@ -961,7 +991,10 @@ fn start_batch(
             .event
             .files
             .iter()
-            .map(|f| item.staging_dir.join(&f.name))
+            .map(|f| {
+                crate::download::safe_join(&item.staging_dir, &f.name)
+                    .unwrap_or_else(|| item.staging_dir.join(&f.name))
+            })
             .collect();
         // Use real librqbit for public swarms; keep loopback wire for 127.0.0.1 unit tests.
         let handle = if !crate::rqbit_engine::is_loopback_test_mode(

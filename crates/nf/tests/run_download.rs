@@ -290,25 +290,37 @@ fn run_model_launches_installed_runtime() {
     );
     let t = MockTransport::with_models(vec![ev]);
 
-    // fake llama-cli shell script on PATH; it records its cwd to prove spawn
+    // fake llama-cli shell/cmd script on PATH; it records its cwd to prove spawn
     let bin_dir = temp_dir("run-bin");
     let marker = bin_dir.join("launch-cwd.txt");
-    let script = bin_dir.join("llama-cli");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\npwd > {}\nexit 0\n", marker.display()),
-    )
-    .unwrap();
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        let script = bin_dir.join("llama-cli.cmd");
+        std::fs::write(
+            &script,
+            format!("@echo off\r\ncd > \"{}\"\r\nexit /b 0\r\n", marker.display()),
+        )
+        .unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        let script = bin_dir.join("llama-cli");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\npwd > \"{}\"\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
     }
     let _ = std::fs::remove_file(&marker);
-    let orig_path = std::env::var("PATH").ok();
-    std::env::set_var("PATH", bin_dir.to_str().unwrap());
+    let orig_path = std::env::var_os("PATH");
+    std::env::set_var("PATH", &bin_dir);
     let (code, out) = run(
         &[
             "run",
@@ -320,8 +332,9 @@ fn run_model_launches_installed_runtime() {
         ],
         &t,
     );
-    if let Some(p) = orig_path {
-        std::env::set_var("PATH", p);
+    match orig_path {
+        Some(p) => std::env::set_var("PATH", p),
+        None => std::env::remove_var("PATH"),
     }
     assert_eq!(code, 0, "runtime exit code is returned: {out}");
     assert!(

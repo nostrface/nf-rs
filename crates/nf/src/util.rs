@@ -4,6 +4,7 @@
 //! server/relay/src/scrape.ts parseDuration.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -371,4 +372,262 @@ pub fn write_json_pretty(w: &mut dyn Write, value: &Value) {
 pub fn write_json_compact(w: &mut dyn Write, value: &Value) {
     let s = serde_json::to_string(value).expect("json serialization cannot fail");
     let _ = writeln!(w, "{s}");
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn resolve_home_from_vars(
+    home: Option<&str>,
+    userprofile: Option<&str>,
+    homedrive: Option<&str>,
+    homepath: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    if let Some(up) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(up));
+    }
+    if let (Some(d), Some(p)) = (
+        homedrive.map(str::trim).filter(|s| !s.is_empty()),
+        homepath.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        return Some(PathBuf::from(format!("{d}{p}")));
+    }
+    None
+}
+
+/// Cross-platform user home directory: checks non-empty `HOME` first (preserving
+/// test overrides on all OSes), then Windows `USERPROFILE`, then `HOMEDRIVE`+`HOMEPATH`.
+pub fn user_home_dir() -> Option<PathBuf> {
+    resolve_home_from_vars(
+        non_empty_env("HOME").as_deref(),
+        non_empty_env("USERPROFILE").as_deref(),
+        non_empty_env("HOMEDRIVE").as_deref(),
+        non_empty_env("HOMEPATH").as_deref(),
+    )
+}
+
+/// Base config directory (`$XDG_CONFIG_HOME` -> `<home>/.config` -> `%APPDATA%` -> temp fallback),
+/// never falling back to CWD `"."`.
+pub fn user_config_dir(home_override: Option<&str>) -> PathBuf {
+    if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg);
+    }
+    if let Some(h) = home_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h).join(".config");
+    }
+    if let Some(h) = user_home_dir() {
+        return h.join(".config");
+    }
+    if let Some(appdata) = non_empty_env("APPDATA") {
+        return PathBuf::from(appdata);
+    }
+    std::env::temp_dir().join("nostrface-home").join(".config")
+}
+
+/// Base data directory (`$XDG_DATA_HOME` -> `<home>/.local/share` -> `%LOCALAPPDATA%` -> temp fallback),
+/// never falling back to CWD `"."`.
+pub fn user_data_dir(home_override: Option<&str>) -> PathBuf {
+    if let Some(xdg) = non_empty_env("XDG_DATA_HOME") {
+        return PathBuf::from(xdg);
+    }
+    if let Some(h) = home_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h).join(".local").join("share");
+    }
+    if let Some(h) = user_home_dir() {
+        return h.join(".local").join("share");
+    }
+    if let Some(local) = non_empty_env("LOCALAPPDATA") {
+        return PathBuf::from(local);
+    }
+    std::env::temp_dir()
+        .join("nostrface-home")
+        .join(".local")
+        .join("share")
+}
+
+/// Base cache directory (`$XDG_CACHE_HOME` -> `<home>/.cache` -> `%LOCALAPPDATA%` -> temp fallback),
+/// never falling back to CWD `"."`.
+pub fn user_cache_dir(home_override: Option<&str>) -> PathBuf {
+    if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
+        return PathBuf::from(xdg);
+    }
+    if let Some(h) = home_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h).join(".cache");
+    }
+    if let Some(h) = user_home_dir() {
+        return h.join(".cache");
+    }
+    if let Some(local) = non_empty_env("LOCALAPPDATA") {
+        return PathBuf::from(local);
+    }
+    std::env::temp_dir().join("nostrface-home").join(".cache")
+}
+
+/// Strip Windows extended-length verbatim prefixes (`\\?\UNC\server\share\...` ->
+/// `\\server\share\...` and `\\?\X:\...` -> `X:\...`) when the resulting path is
+/// `< 248` characters (safe for Win32 `MAX_PATH` APIs and PowerShell cmdlets).
+pub fn strip_verbatim_prefix_str(s: &str) -> Option<String> {
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        let candidate = format!(r"\\{rest}");
+        if candidate.chars().count() < 248 {
+            return Some(candidate);
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+            && rest.chars().count() < 248
+        {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+/// Strip Windows `\\?\` verbatim prefixes from `p` when `< 248` characters.
+pub fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    if let Some(s) = p.to_str() {
+        if let Some(clean) = strip_verbatim_prefix_str(s) {
+            return PathBuf::from(clean);
+        }
+    }
+    p
+}
+
+/// Canonicalize `p` and strip Windows `\\?\` verbatim prefixes when `< 248` chars
+/// so user-facing JSON output and subprocess arguments never leak `\\?\C:\...`.
+pub fn clean_canonicalize<P: AsRef<Path>>(p: P) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(p.as_ref()).map(strip_verbatim_prefix)
+}
+
+/// Rename `from` -> `to`, retrying with short exponential backoff on transient
+/// Windows `PermissionDenied` / sharing violations (`ERROR_ACCESS_DENIED = 5`,
+/// `ERROR_SHARING_VIOLATION = 32`) caused by Windows Defender / Search Indexer.
+pub fn atomic_rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut delay_ms = 15u64;
+    for attempt in 0..6u32 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let transient_win_lock = cfg!(windows)
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5) | Some(32)));
+                if transient_win_lock && attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    delay_ms *= 2;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+/// Format an actionable link/hardlink error, specifically guiding Windows users
+/// when cross-drive staging (`ERROR_NOT_SAME_DEVICE = 17`) fails without Developer Mode.
+pub fn format_cross_drive_link_error(src: &Path, dst: &Path, err: &std::io::Error) -> String {
+    if err.raw_os_error() == Some(17) {
+        format!(
+            "cannot stage {} -> {} across different drives ({err}): \
+             enable Windows Developer Mode (Settings -> System -> For developers) \
+             for cross-drive symlinks, or pass --staging-dir on the same drive",
+            src.display(),
+            dst.display()
+        )
+    } else {
+        format!("{}: {err}", dst.display())
+    }
+}
+
+#[cfg(test)]
+mod win_compat_tests {
+    use super::*;
+
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_unc_and_long_paths() {
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\C:\Users\alice\bin\nf.exe").as_deref(),
+            Some(r"C:\Users\alice\bin\nf.exe")
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\UNC\fileserver\weights\model.gguf").as_deref(),
+            Some(r"\\fileserver\weights\model.gguf")
+        );
+        assert!(strip_verbatim_prefix_str("/Users/alice/bin/nf").is_none());
+
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert!(
+            strip_verbatim_prefix_str(&long_path).is_none(),
+            ">= 248 char paths must retain \\\\?\\ prefix"
+        );
+    }
+
+    #[test]
+    fn cross_drive_error_17_gives_developer_mode_and_staging_dir_guidance() {
+        let err = std::io::Error::from_raw_os_error(17);
+        let msg = format_cross_drive_link_error(
+            Path::new(r"D:\models\qwen.gguf"),
+            Path::new(r"C:\staging\abc\qwen.gguf"),
+            &err,
+        );
+        assert!(msg.contains("Windows Developer Mode"), "{msg}");
+        assert!(msg.contains("--staging-dir"), "{msg}");
+    }
+
+    #[test]
+    fn atomic_rename_retry_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!("nf-util-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("part.tmp");
+        let dst = dir.join("final.bin");
+        std::fs::write(&src, b"new-bytes").unwrap();
+        std::fs::write(&dst, b"old-bytes").unwrap();
+        atomic_rename_retry(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_home_priority_and_windows_fallbacks() {
+        assert_eq!(
+            resolve_home_from_vars(
+                Some("/custom/home"),
+                Some(r"C:\Users\alice"),
+                Some("C:"),
+                Some(r"\Users\alice"),
+            ),
+            Some(PathBuf::from("/custom/home"))
+        );
+        assert_eq!(
+            resolve_home_from_vars(
+                Some("  "),
+                Some(r"C:\Users\alice"),
+                Some("C:"),
+                Some(r"\Users\other"),
+            ),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        assert_eq!(
+            resolve_home_from_vars(None, None, Some("D:"), Some(r"\Users\svc")),
+            Some(PathBuf::from(r"D:\Users\svc"))
+        );
+        assert_eq!(resolve_home_from_vars(None, Some(""), Some("C:"), None), None);
+    }
 }

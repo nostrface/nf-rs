@@ -289,10 +289,13 @@ fn cross_seed_stages_symlinks_and_seeds_local_peer() {
         "stagingDir must be <stagingRoot>/<infohash>, not literal 'staging'"
     );
 
-    // staged symlink tree points at the original blob
+    // staged symlink (or Windows hardlink fallback without Developer Mode) points at the original blob
     let link = expected_dir.join("model-a.gguf");
     let meta = std::fs::symlink_metadata(&link).expect("symlink staged");
-    assert!(meta.file_type().is_symlink(), "staged entry must be a symlink");
+    assert!(
+        meta.file_type().is_symlink() || (cfg!(windows) && meta.file_type().is_file()),
+        "staged entry must be a symlink (or hardlink fallback on Windows)"
+    );
     assert_eq!(
         std::fs::canonicalize(&link).expect("resolve"),
         std::fs::canonicalize(store.join("model-a.gguf")).expect("resolve target")
@@ -788,5 +791,46 @@ fn cross_seed_rebuilds_packing_v11_without_existing_torrent_and_caches() {
         .join(&torrent.info_hash_v1)
         .join(format!("{}.torrent", torrent.info_hash_v1));
     assert!(cached.exists(), "expected cached torrent at {}", cached.display());
+}
+
+#[test]
+fn cross_seed_second_run_replaces_existing_regular_file_from_hardlink_fallback() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let store = temp_store("hardlink-second-run");
+    let staging = temp_store("hardlink-second-run-staging");
+    let fx = fixture(&store, "model-hl.gguf", 20_000);
+
+    // Pre-populate `<staging>/<infohash>/model-hl.gguf` as a regular file (simulating
+    // a first run on Windows without Developer Mode using `std::fs::hard_link`).
+    let pre_staged_dir = staging.join(&fx.info_hash);
+    std::fs::create_dir_all(&pre_staged_dir).unwrap();
+    std::fs::hard_link(
+        store.join("model-hl.gguf"),
+        pre_staged_dir.join("model-hl.gguf"),
+    )
+    .unwrap();
+
+    let port = free_port();
+    let t = MockTransport::with_models(vec![fx.event.clone()]);
+    let (code, out) = run(
+        &[
+            "cross-seed",
+            "--dir",
+            store.to_str().unwrap(),
+            "--staging-dir",
+            staging.to_str().unwrap(),
+            "--bt-port",
+            &port.to_string(),
+            "--seed-time",
+            "150ms",
+            "--relay",
+            "ws://127.0.0.1:9",
+        ],
+        &t,
+    );
+    assert_eq!(code, 0, "second cross-seed run must exit 0:\n{out}");
+    let values = parse_json_stream(&out);
+    assert_eq!(values[0]["seedingCount"], 1, "must seed cleanly on second run:\n{out}");
+    assert_eq!(values[0]["results"][0]["status"], "seeding");
 }
 

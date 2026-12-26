@@ -46,24 +46,27 @@ pub struct SeedHfCacheInput {
     pub policy: Option<SeedPolicy>,
 }
 
-/// Default Hugging Face cache directory.
+/// Default Hugging Face cache directory (checks `HF_HUB_CACHE` first, then
+/// `HF_HOME`, `XDG_CACHE_HOME`, `HOME`/`USERPROFILE`/`HOMEDRIVE`+`HOMEPATH`,
+/// `%LOCALAPPDATA%`, and never falls back to relative CWD).
 pub fn default_cache_dir() -> String {
+    if let Ok(d) = std::env::var("HF_HUB_CACHE") {
+        let t = d.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t).to_string_lossy().to_string();
+        }
+    }
     if let Ok(d) = std::env::var("HF_HOME") {
-        if !d.is_empty() {
-            return format!("{}/hub", d.trim_end_matches('/'));
+        let t = d.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t).join("hub").to_string_lossy().to_string();
         }
     }
-    if let Ok(d) = std::env::var("XDG_CACHE_HOME") {
-        if !d.is_empty() {
-            return format!("{}/huggingface/hub", d.trim_end_matches('/'));
-        }
-    }
-    if let Ok(h) = std::env::var("HOME") {
-        if !h.is_empty() {
-            return format!("{}/.cache/huggingface/hub", h);
-        }
-    }
-    ".cache/huggingface/hub".to_string()
+    crate::util::user_cache_dir(None)
+        .join("huggingface")
+        .join("hub")
+        .to_string_lossy()
+        .to_string()
 }
 
 /// An active snapshot found in the HF cache.
@@ -95,26 +98,75 @@ fn parse_hf_cache_folder(name: &str) -> Option<(&'static str, String)> {
     Some((typ, format!("{owner}/{repo}")))
 }
 
-/// Recursively list regular files (following symlinks) relative to `root`.
-fn walk_files(root: &Path) -> Vec<(String, u64)> {
+/// Recursively list regular files (following symlinks, with loop protection)
+/// relative to `root`, normalized to POSIX `'/'` separators and sorted in
+/// BEP-52 component-wise raw UTF-8 byte order.
+pub fn walk_snapshot_files(root: &Path) -> Vec<(String, u64)> {
     let mut out: Vec<(String, u64)> = Vec::new();
-    walk_into(root, root, &mut out);
+    let mut ancestors: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        ancestors.insert(canon_root);
+    }
+    walk_into(root, root, &mut ancestors, &mut out);
+    out.sort_by(|a, b| nf_core::hybrid::compare_torrent_paths(&a.0, &b.0));
     out
 }
 
-fn walk_into(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) {
+fn walk_into(
+    root: &Path,
+    dir: &Path,
+    ancestors: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<(String, u64)>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let fname_str = fname.to_string_lossy();
+        if matches!(
+            fname_str.as_ref(),
+            ".git" | ".pad" | ".huggingface" | ".cache" | "__pycache__"
+        ) {
+            continue;
+        }
         let path = ent.path();
-        let Ok(meta) = ent.metadata() else {
+        // Follow symlinks so real huggingface_hub `snapshots/<rev>/* -> ../../blobs/<sha>`
+        // entries resolve to their target file size on Windows, macOS, and Linux.
+        let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
         if meta.is_dir() {
-            walk_into(root, &path, out);
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                if !ancestors.insert(canon.clone()) {
+                    continue;
+                }
+                walk_into(root, &path, ancestors, out);
+                ancestors.remove(&canon);
+            }
         } else if meta.is_file() {
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().to_string();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(os) => Some(os.to_string_lossy().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel.is_empty() {
+                continue;
+            }
+            // Keep `.incomplete` and `.lock` visible so `scan_hf_cache` detects
+            // and skips incomplete snapshots; otherwise exclude OS/editor junk
+            // (`.DS_Store`, `desktop.ini`, `thumbs.db`, `.tmp`, `.part`, etc.).
+            if !rel.ends_with(".incomplete")
+                && !rel.ends_with(".lock")
+                && nf_core::oap::should_exclude_oap_path(&rel)
+            {
+                continue;
+            }
             out.push((rel, meta.len()));
         }
     }
@@ -133,7 +185,7 @@ fn scan_hf_cache(
         return results;
     };
     for ent in entries.flatten() {
-        let Ok(meta) = ent.metadata() else {
+        let Ok(meta) = std::fs::metadata(ent.path()) else {
             continue;
         };
         if !meta.is_dir() {
@@ -163,7 +215,7 @@ fn scan_hf_cache(
         };
         let mut revs: Vec<(String, PathBuf, SystemTime)> = Vec::new();
         for rev in snaps.flatten() {
-            let Ok(m) = rev.metadata() else {
+            let Ok(m) = std::fs::metadata(rev.path()) else {
                 continue;
             };
             if !m.is_dir() {
@@ -181,7 +233,7 @@ fn scan_hf_cache(
             pb.cmp(&pa).then_with(|| b.2.cmp(&a.2))
         });
         for (rev, dir, _mtime) in revs {
-            let files = walk_files(&dir);
+            let files = walk_snapshot_files(&dir);
             if files.is_empty() {
                 continue;
             }
@@ -428,7 +480,10 @@ pub fn run_seed_hf_cache(
             .iter()
             .map(|(rel, size)| nf_core::hybrid::HybridFileSource {
                 path: rel.clone(),
-                source: nf_core::hybrid::FileSource::Path(snap.snapshot_dir.join(rel)),
+                source: nf_core::hybrid::FileSource::Path(
+                    crate::download::safe_join(&snap.snapshot_dir, rel)
+                        .unwrap_or_else(|| snap.snapshot_dir.join(rel)),
+                ),
                 length: Some(*size as usize),
             })
             .collect();
@@ -570,7 +625,13 @@ pub fn run_seed_hf_cache(
     let mut sessions = Vec::new();
     let base_port = engine.opts.torrent_port.unwrap_or(0);
     for (snap, info_hash, files, trackers, torrent_bytes) in &to_seed {
-        let paths: Vec<PathBuf> = files.iter().map(|f| snap.snapshot_dir.join(&f.name)).collect();
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .map(|f| {
+                crate::download::safe_join(&snap.snapshot_dir, &f.name)
+                    .unwrap_or_else(|| snap.snapshot_dir.join(&f.name))
+            })
+            .collect();
         let handle = if !crate::rqbit_engine::is_loopback_test_mode(
             trackers,
             &input.relays,

@@ -205,8 +205,12 @@ fn build_session_opts(opts: &RqbitEngineOptions, listen_port: Option<u16>) -> Se
 fn is_addr_in_use_err(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("address already in use")
+        || lower.contains("only one usage of each socket address")
+        || lower.contains("forbidden by its access permissions")
         || lower.contains("os error 48")
         || lower.contains("os error 98")
+        || lower.contains("os error 10048")
+        || lower.contains("os error 10013")
         || lower.contains("eaddrinuse")
 }
 
@@ -506,4 +510,20 @@ pub fn is_loopback_test_mode(trackers: &[String], relays: &[String], dht: bool) 
         return trackers.iter().all(|t| is_loopback_url(t));
     }
     !dht || (!relays.is_empty() && relays.iter().all(|r| is_loopback_url(r)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addr_in_use_matches_unix_and_windows_winsock_10048() {
+        assert!(is_addr_in_use_err("Address already in use (os error 48)"));
+        assert!(is_addr_in_use_err("Address already in use (os error 98)"));
+        assert!(is_addr_in_use_err(
+            "Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)"
+        ));
+        assert!(is_addr_in_use_err("bind failed: os error 10048"));
+        assert!(!is_addr_in_use_err("permission denied (os error 13)"));
+    }
 }

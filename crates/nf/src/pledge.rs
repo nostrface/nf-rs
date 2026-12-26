@@ -75,11 +75,9 @@ pub struct StatsArchiveEntry {
 }
 
 pub fn default_config_path(home: Option<&str>) -> PathBuf {
-    let base = match std::env::var("XDG_CONFIG_HOME") {
-        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-        _ => home_home(home).join(".config"),
-    };
-    base.join("nostrface").join("seeder.json")
+    crate::util::user_config_dir(home)
+        .join("nostrface")
+        .join("seeder.json")
 }
 
 pub fn default_data_dir(home: Option<&str>) -> PathBuf {
@@ -97,17 +95,15 @@ pub fn default_pledge_dir_with(home: Option<&str>, data_marker: &Path) -> PathBu
 }
 
 fn home_home(home: Option<&str>) -> PathBuf {
-    home.map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."))
-    })
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h);
+    }
+    crate::util::user_home_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("nostrface-home"))
 }
 
 fn data_home(home: Option<&str>) -> PathBuf {
-    std::env::var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home_home(home).join(".local").join("share"))
+    crate::util::user_data_dir(home)
 }
 
 pub fn dir_usage_bytes(dir: &str) -> u64 {
@@ -299,7 +295,42 @@ fn statfs_free_bytes(path: &Path) -> Option<u64> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn statfs_free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_avail: u64 = 0;
+    let rc = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        Some(free_avail)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn statfs_free_bytes(_path: &Path) -> Option<u64> {
     None
 }
@@ -708,21 +739,37 @@ pub fn systemd_startup_note(systemctl_ok: bool) -> Option<String> {
     }
 }
 
+/// True on platforms where `nf pledge` supports automatic user login service
+/// installation (macOS LaunchAgent / Linux systemd user service; skipped on Windows).
+pub fn autostart_supported_on_platform(os: &str) -> bool {
+    matches!(os, "macos" | "linux")
+}
+
 fn resolve_nf_binary() -> String {
     if let Ok(exe) = std::env::current_exe() {
         if exe.is_file() {
-            return exe.to_string_lossy().to_string();
+            return crate::util::clean_canonicalize(&exe)
+                .unwrap_or_else(|_| crate::util::strip_verbatim_prefix(exe))
+                .to_string_lossy()
+                .to_string();
         }
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let local_bin = Path::new(&home).join(".local").join("bin").join("nf");
-    if local_bin.exists() {
-        return local_bin.to_string_lossy().to_string();
+    let bin_name = if cfg!(windows) { "nf.exe" } else { "nf" };
+    if let Some(home) = crate::util::user_home_dir() {
+        let local_bin = home.join(".local").join("bin").join(bin_name);
+        if local_bin.is_file() {
+            return local_bin.to_string_lossy().to_string();
+        }
+        let cargo_bin = home.join(".cargo").join("bin").join(bin_name);
+        if cargo_bin.is_file() {
+            return cargo_bin.to_string_lossy().to_string();
+        }
     }
-    if Path::new("/usr/local/bin/nf").exists() {
+    #[cfg(not(windows))]
+    if Path::new("/usr/local/bin/nf").is_file() {
         return "/usr/local/bin/nf".to_string();
     }
-    "nf".to_string()
+    bin_name.to_string()
 }
 
 /// installAutostart (pledge.ts:268-390): writes the LaunchAgent/systemd unit
@@ -910,10 +957,16 @@ pub fn run_pledge(
         .or_else(|| saved_get("includeCrossSeed").and_then(|b| b.as_bool()))
         .unwrap_or(true);
 
-    let auto_start = input
-        .startup
-        .or_else(|| saved_get("autoStart").and_then(|b| b.as_bool()))
-        .unwrap_or(false);
+    let auto_start = if !autostart_supported_on_platform(std::env::consts::OS)
+        && input.startup.is_none()
+    {
+        false
+    } else {
+        input
+            .startup
+            .or_else(|| saved_get("autoStart").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    };
 
     let relays = if !input.relays.is_empty() {
         input.relays.clone()

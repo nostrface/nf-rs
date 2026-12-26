@@ -76,7 +76,11 @@ pub fn should_exclude_oap_path(rel_path: &str) -> bool {
     if base == ".gitattributes" {
         return false;
     }
-    if EXCLUDED_DIR_NAMES.contains(&base) || EXCLUDED_EXACT_FILES.contains(&base) {
+    if EXCLUDED_DIR_NAMES.contains(&base)
+        || EXCLUDED_EXACT_FILES
+            .iter()
+            .any(|ex| base.eq_ignore_ascii_case(ex))
+    {
         return true;
     }
     if base.starts_with(".env.") {

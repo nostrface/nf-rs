@@ -764,13 +764,29 @@ pub fn run_patch_apply(
         for shard_path in &dirty_order {
             let buf = &shard_buffers[shard_path];
             let dest_path = explicit_out.as_ref().unwrap_or(shard_path);
+            if let Some(parent) = dest_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
             if dest_path == shard_path {
                 let mut bak_os = shard_path.as_os_str().to_os_string();
                 bak_os.push(".bak");
                 let bak_path = PathBuf::from(bak_os);
                 fs::copy(shard_path, &bak_path)?;
             }
-            fs::write(dest_path, buf)?;
+            // Write via a sibling temp file + atomic_rename_retry instead of
+            // truncating `.safetensors` in-place (prevents corruption or Windows
+            // mapped-file / Defender sharing-violation truncation failures).
+            let mut tmp_os = dest_path.as_os_str().to_os_string();
+            tmp_os.push(format!(".tmp.{}", std::process::id()));
+            let tmp_path = PathBuf::from(tmp_os);
+            if let Err(e) = fs::write(&tmp_path, buf)
+                .and_then(|_| crate::util::atomic_rename_retry(&tmp_path, dest_path))
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
         }
     }
 

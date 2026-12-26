@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "nf"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "hex",
  "libc",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "nf-core"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "nf-relay"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum 0.7.9",
  "flate2",

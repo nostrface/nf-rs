@@ -87,7 +87,7 @@ pub fn name_candidates(dir: &Path, p: &nf_core::nip35::ParsedModelEvent, explici
         ],
         None => vec![],
     };
-    let base_name = std::fs::canonicalize(dir)
+    let base_name = crate::util::clean_canonicalize(dir)
         .ok()
         .and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_string()));
     let mut raw: Vec<String> = rev_names;
@@ -104,7 +104,13 @@ pub fn name_candidates(dir: &Path, p: &nf_core::nip35::ParsedModelEvent, explici
     raw.push(p.model_id.clone());
     let mut out: Vec<String> = Vec::new();
     for s in raw {
-        if s.is_empty() || s.contains('/') {
+        if s.is_empty()
+            || s == "."
+            || s == ".."
+            || s.contains('/')
+            || s.contains('\\')
+            || s.contains(':')
+        {
             continue;
         }
         if !out.contains(&s) {
@@ -218,13 +224,11 @@ pub fn match_torrent(
     // 2. rebuild from the event's file list
     let mut files: Vec<RebuildFile> = Vec::new();
     for f in &p.files {
-        let rel = Path::new(&f.name);
-        if rel.is_absolute() || f.name.contains("..") {
-            return Err(format!("seed: unsafe path in event: {}", f.name));
-        }
+        let abs = crate::download::safe_join(dir, &f.name)
+            .ok_or_else(|| format!("seed: unsafe path in event: {}", f.name))?;
         files.push(RebuildFile {
             rel: f.name.clone(),
-            abs: dir.join(rel),
+            abs,
             len: f.size,
         });
     }
@@ -522,7 +526,7 @@ pub fn run_seed_with_args(
     let parsed_owned = match best {
         Some(ev) => ev,
         None if want_publish => {
-            let abs_dir = std::fs::canonicalize(&input.dir)
+            let abs_dir = crate::util::clean_canonicalize(&input.dir)
                 .map_err(|e| format!("seed: cannot resolve {}: {e}", input.dir))?;
             let hf_imp = if crate::hf_fallback::can_use_upstream(args, Some(transport)) {
                 crate::hf_fallback::fetch_hf_upstream_repo(
@@ -596,7 +600,7 @@ pub fn run_seed_with_args(
         return Ok(1);
     }
 
-    let dir = std::fs::canonicalize(&input.dir)
+    let dir = crate::util::clean_canonicalize(&input.dir)
         .map_err(|e| format!("seed: cannot resolve {}: {e}", input.dir))?;
     let opts = MatchOptions {
         torrent_path: input.torrent_path.clone(),
@@ -671,7 +675,14 @@ pub fn run_seed_with_args(
             sha256: f.sha256.clone().unwrap_or_default(),
         })
         .collect();
-    let paths: Vec<PathBuf> = parsed.files.iter().map(|f| dir.join(&f.name)).collect();
+    let paths: Vec<PathBuf> = parsed
+        .files
+        .iter()
+        .map(|f| {
+            crate::download::safe_join(&dir, &f.name)
+                .ok_or_else(|| format!("seed: unsafe path in event: {}", f.name))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let port = engine.opts.torrent_port.unwrap_or(0) as u16;
     let handle = if crate::rqbit_engine::is_loopback_test_mode(
         &trackers,

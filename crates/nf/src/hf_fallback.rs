@@ -599,7 +599,9 @@ pub fn download_and_verify_hf_non_lfs_file(
                 "error": "upstream non-LFS file failed git-blob SHA-1 / size verification",
             });
         }
-        if let Err(e) = std::fs::write(&part, &inline_bytes).and_then(|_| std::fs::rename(&part, &dest)) {
+        if let Err(e) = std::fs::write(&part, &inline_bytes)
+            .and_then(|_| crate::util::atomic_rename_retry(&part, &dest))
+        {
             let _ = std::fs::remove_file(&part);
             return json!({
                 "name": file_name,
@@ -736,7 +738,7 @@ pub fn download_and_verify_hf_non_lfs_file(
             continue;
         }
 
-        if let Err(e) = std::fs::rename(&part, &dest) {
+        if let Err(e) = crate::util::atomic_rename_retry(&part, &dest) {
             let _ = std::fs::remove_file(&part);
             last_error = Some(e.to_string());
             continue;
@@ -796,21 +798,47 @@ pub fn resolve_auto_archive_secret_key(explicit_nsec: Option<&str>) -> Result<[u
     Err("--publish requires a Nostr key (--nsec nsec1..., NF_NSEC env, or generate one in `nf ui`)".to_string())
 }
 
-fn walk_regular_files_sorted(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf, u64)>) -> std::io::Result<()> {
+fn walk_regular_files_sorted(
+    root: &Path,
+    cur: &Path,
+    ancestors: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf, u64)>,
+) -> std::io::Result<()> {
     let entries = std::fs::read_dir(cur)?;
     let root_name = root.file_name().and_then(|s| s.to_str()).unwrap_or("");
     for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let fname_str = fname.to_string_lossy();
+        if matches!(
+            fname_str.as_ref(),
+            ".git" | ".pad" | ".huggingface" | ".cache" | "__pycache__"
+        ) {
+            continue;
+        }
         let p = ent.path();
         let rel = match p.strip_prefix(root) {
-            Ok(r) => r.to_string_lossy().replace('\\', "/"),
+            Ok(r) => r
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(os) => Some(os.to_string_lossy().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/"),
             Err(_) => continue,
         };
-        if rel == ".git" || rel.starts_with(".git/") || rel.starts_with(".cache/huggingface") {
+        if rel.is_empty() || nf_core::oap::should_exclude_oap_path(&rel) {
             continue;
         }
         let Ok(st) = std::fs::metadata(&p) else { continue };
         if st.is_dir() {
-            walk_regular_files_sorted(root, &p, out)?;
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                if !ancestors.insert(canon.clone()) {
+                    continue;
+                }
+                walk_regular_files_sorted(root, &p, ancestors, out)?;
+                ancestors.remove(&canon);
+            }
         } else if st.is_file() {
             if rel == format!("{root_name}.torrent")
                 || rel.ends_with(".torrent.part")
@@ -851,9 +879,13 @@ pub fn pack_and_optionally_publish_hf_dir(
     };
 
     let mut walked = Vec::new();
-    walk_regular_files_sorted(dir, dir, &mut walked)
+    let mut ancestors: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+        ancestors.insert(canon_dir);
+    }
+    walk_regular_files_sorted(dir, dir, &mut ancestors, &mut walked)
         .map_err(|e| format!("walk {}: {e}", dir.display()))?;
-    walked.sort_by(|a, b| a.0.cmp(&b.0));
+    walked.sort_by(|a, b| nf_core::hybrid::compare_torrent_paths(&a.0, &b.0));
     if walked.is_empty() {
         return Err(format!("no verified files in {} to pack", dir.display()));
     }
