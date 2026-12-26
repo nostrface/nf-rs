@@ -44,8 +44,14 @@ impl RelayHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(jh) = self.join_handle.take() {
-            let _ = jh.await;
+        if let Some(mut jh) = self.join_handle.take() {
+            // Bound WebSocket drain wait to 1s so persistent Nostr clients never block SIGTERM
+            if tokio::time::timeout(std::time::Duration::from_secs(1), &mut jh)
+                .await
+                .is_err()
+            {
+                jh.abort();
+            }
         }
     }
 }
