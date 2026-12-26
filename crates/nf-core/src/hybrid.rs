@@ -558,12 +558,18 @@ pub fn assemble_hybrid_torrent(
     })
 }
 
-/// Encode a dict whose keys are raw bytes (BEP-52 `piece layers`).
+/// Encode a dict whose keys are raw bytes (BEP-52 `piece layers`), deduplicating
+/// identical `pieces_root` keys when two multi-piece files have identical contents.
 fn bencode_binary_key_dict(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut sorted: Vec<&(Vec<u8>, Vec<u8>)> = entries.iter().collect();
     sorted.sort_by(|x, y| compare_bytes(&x.0, &y.0));
     let mut out = vec![b'd'];
+    let mut prev_key: Option<&[u8]> = None;
     for (k, v) in sorted {
+        if prev_key == Some(k.as_slice()) {
+            continue;
+        }
+        prev_key = Some(k.as_slice());
         out.extend(bencode(&bencode_raw_string(k)));
         out.extend(bencode(&bencode_raw_string(v)));
     }

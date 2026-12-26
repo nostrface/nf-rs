@@ -959,7 +959,7 @@ pub fn web_seed_file_urls(seed: &nf_core::nip35::WebSeed, file_path: &str, torre
 
 /// Resolve `name` under `dir`, refusing paths that escape it (empty, `.`, `..`,
 /// leading `/` or `\`, `\0`, backslashes, or Windows drive-letter prefixes).
-pub(crate) fn safe_join(dir: &Path, name: &str) -> Option<PathBuf> {
+pub fn safe_join(dir: &Path, name: &str) -> Option<PathBuf> {
     let bytes = name.as_bytes();
     if name.is_empty()
         || name.starts_with('/')
@@ -1081,25 +1081,44 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     total_part.trim().parse::<u64>().ok()
 }
 
+fn active_http_proxy() -> Option<ureq::Proxy> {
+    for k in ["NF_NOSTR_PROXY", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let norm = trimmed.replace("socks5h://", "socks5://");
+                if let Ok(p) = ureq::Proxy::new(&norm) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn build_webseed_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
-        .timeout_per_call(Some(Duration::from_secs(180)))
-        .build();
-    ureq::Agent::new_with_config(config)
+        .timeout_per_call(Some(Duration::from_secs(180)));
+    if let Some(p) = active_http_proxy() {
+        builder = builder.proxy(Some(p));
+    }
+    ureq::Agent::new_with_config(builder.build())
 }
 
 /// Agent for single-stream full-file downloads: connect/header timeouts only
 /// (no `timeout_per_call`, which would otherwise kill multi-GiB streams at 180s).
 fn build_streaming_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .build();
-    ureq::Agent::new_with_config(config)
+        .timeout_recv_response(Some(Duration::from_secs(60)));
+    if let Some(p) = active_http_proxy() {
+        builder = builder.proxy(Some(p));
+    }
+    ureq::Agent::new_with_config(builder.build())
 }
 
 fn write_at_offset(file: &std::sync::Mutex<std::fs::File>, offset: u64, data: &[u8]) -> std::io::Result<()> {
@@ -1523,22 +1542,66 @@ pub fn download_file_http_sized(
     }
 
     let stream_agent = build_streaming_agent();
-    let existing_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    let mut req = stream_agent
-        .get(url)
-        .header("Accept", "*/*")
-        .header("User-Agent", crate::update::USER_AGENT);
+    let mut existing_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     if existing_len > 0 {
-        req = req.header("Range", &format!("bytes={existing_len}-"));
-    }
-    if is_hf_host(url) {
-        if let Some(tok) = hf_token_from_env() {
-            req = req.header("Authorization", &format!("Bearer {tok}"));
+        if let Some(sz) = expected_size {
+            if existing_len >= sz {
+                if existing_len == sz {
+                    if let Ok(actual) = nf_core::verify::sha256_file(&part.to_string_lossy()) {
+                        if actual.eq_ignore_ascii_case(expected_sha256) {
+                            std::fs::rename(&part, dest)
+                                .map_err(|e| format!("rename {}: {e}", dest.display()))?;
+                            return Ok(HttpFileOutcome {
+                                verified: true,
+                                size: existing_len,
+                            });
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&part);
+                existing_len = 0;
+            }
         }
     }
 
-    let mut resp = req.call().map_err(|e| format!("http GET {url}: {e}"))?;
-    let status = resp.status().as_u16();
+    let make_req = |offset: u64| {
+        let mut r = stream_agent
+            .get(url)
+            .header("Accept", "*/*")
+            .header("User-Agent", crate::update::USER_AGENT);
+        if offset > 0 {
+            r = r.header("Range", &format!("bytes={offset}-"));
+        }
+        if is_hf_host(url) {
+            if let Some(tok) = hf_token_from_env() {
+                r = r.header("Authorization", &format!("Bearer {tok}"));
+            }
+        }
+        r
+    };
+
+    let mut resp = make_req(existing_len)
+        .call()
+        .map_err(|e| format!("http GET {url}: {e}"))?;
+    let mut status = resp.status().as_u16();
+    if existing_len > 0 && status == 416 {
+        if let Ok(actual) = nf_core::verify::sha256_file(&part.to_string_lossy()) {
+            if actual.eq_ignore_ascii_case(expected_sha256)
+                && expected_size.map(|sz| sz == existing_len).unwrap_or(true)
+            {
+                std::fs::rename(&part, dest)
+                    .map_err(|e| format!("rename {}: {e}", dest.display()))?;
+                return Ok(HttpFileOutcome {
+                    verified: true,
+                    size: existing_len,
+                });
+            }
+        }
+        let _ = std::fs::remove_file(&part);
+        existing_len = 0;
+        resp = make_req(0).call().map_err(|e| format!("http GET {url}: {e}"))?;
+        status = resp.status().as_u16();
+    }
     if status != 200 && status != 206 {
         return Err(format!("HTTP {status} for {url}"));
     }
@@ -2171,6 +2234,16 @@ pub fn run_model_with_args(
     let mut hf_git_oids: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
 
+    let author_set: std::collections::HashSet<String> = input
+        .authors
+        .iter()
+        .map(|a| crate::cross_seed::normalize_author_key(a))
+        .filter(|a| !a.is_empty())
+        .collect();
+    if !input.authors.is_empty() && author_set.is_empty() {
+        return Err("run: invalid --author pubkey (expected 64-char hex or npub1...)".into());
+    }
+
     let found_relay = events
         .into_iter()
         .filter(|e| {
@@ -2189,11 +2262,34 @@ pub fn run_model_with_args(
                 e.model_id == lookup_id
             }
         })
+        .filter(|e| {
+            if author_set.is_empty() {
+                true
+            } else {
+                author_set.contains(&e.event.pubkey.to_ascii_lowercase())
+            }
+        })
         .filter(|e| match input.revision.as_deref() {
-            Some(rev) => e.revision.as_deref() == Some(rev),
+            Some(rev) => match e.revision.as_deref() {
+                Some(er) => {
+                    er.eq_ignore_ascii_case(rev)
+                        || (rev.len() >= 7
+                            && er.to_ascii_lowercase().starts_with(&rev.to_ascii_lowercase()))
+                }
+                None => false,
+            },
             None => true,
         })
-        .max_by_key(|e| e.event.created_at);
+        .max_by_key(|e| {
+            let official_rank = if author_set.is_empty()
+                && e.event.pubkey.eq_ignore_ascii_case(OFFICIAL_NOSTRFACE_PUBKEY)
+            {
+                1u8
+            } else {
+                0u8
+            };
+            (official_rank, e.event.created_at)
+        });
 
     let mut parsed_owned = match found_relay {
         Some(ev) => ev,
@@ -2421,7 +2517,14 @@ pub fn run_model_with_args(
     // ollama: register the verified GGUF via a Modelfile (run.ts:525-547)
     if plan.runtime == "ollama" {
         if let (Some(mf), Some(name)) = (&plan.ollama_modelfile_path, plan.ollama_model_name.clone()) {
-            std::fs::write(mf, format!("FROM {}\n", plan.entrypoint))
+            if plan.entrypoint.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                return Err("run: refusing unsafe entrypoint containing control characters for Ollama Modelfile".into());
+            }
+            let quoted_ep = format!(
+                "\"{}\"",
+                plan.entrypoint.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            std::fs::write(mf, format!("FROM {quoted_ep}\n"))
                 .map_err(|e| format!("run: write Modelfile: {e}"))?;
             let rc = std::process::Command::new("ollama")
                 .args(["create", &name, "-f", &mf.to_string_lossy()])

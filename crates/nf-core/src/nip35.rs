@@ -380,6 +380,7 @@ pub struct ParsedModelEvent {
     pub architecture: Option<String>,
     pub quantization: Option<String>,
     pub params: Option<String>,
+    pub base_model: Option<String>,
     pub files: Vec<ParsedModelFile>,
     /// every web seed URL (flat and BEP-19), in tag order
     pub web_seeds: Vec<String>,
@@ -432,12 +433,70 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
 
     // NIP-35 `title` wins; legacy events carry the title in `t`
     let title = first("title").or_else(|| first("t"))?;
-    let model_id = first("d")?;
-    let info_hash_hex = first("x")?.to_lowercase();
+    let openface_repo = by_tag("openface_repo").first().copied();
+    let of_type = openface_repo
+        .and_then(|t| t.get(1))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let of_repo_id = openface_repo
+        .and_then(|t| t.get(2))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let of_subset = openface_repo
+        .and_then(|t| t.get(3))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let of_revision = openface_repo
+        .and_then(|t| t.get(4))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let model_id = match of_repo_id {
+        Some(ref repo) => match of_subset {
+            Some(ref sub) => format!("{repo}--{sub}"),
+            None => repo.clone(),
+        },
+        None => first("d")?,
+    };
+
+    let mut info_hash_v2: Option<String> = None;
+    let mut oap_content_id: Option<String> = None;
+    for t in by_tag("i") {
+        if let Some(v) = t.get(1) {
+            let v = v.to_lowercase();
+            if info_hash_v2.is_none() {
+                if let Some(rest) = v.strip_prefix("btmh:1220") {
+                    if is_hex_len(rest, 64) {
+                        info_hash_v2 = Some(rest.to_string());
+                        continue;
+                    }
+                }
+            }
+            if oap_content_id.is_none() && is_valid_oap_content_id(&v) {
+                oap_content_id = Some(v);
+            }
+        }
+    }
+    if info_hash_v2.is_none() {
+        for t in by_tag("btmh") {
+            if let Some(v) = t.get(1) {
+                let v = v.to_lowercase();
+                if let Some(rest) = v.strip_prefix("1220") {
+                    if is_hex_len(rest, 64) {
+                        info_hash_v2 = Some(rest.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let info_hash_hex = first("x")
+        .or_else(|| info_hash_v2.clone())?
+        .to_lowercase();
     if !(is_hex_len(&info_hash_hex, 40) || is_hex_len(&info_hash_hex, 64)) {
         return None;
     }
-    let revision = first("revision");
+    let revision = first("revision").or(of_revision);
     if let Some(ref rev) = revision {
         if !is_valid_revision(rev) {
             return None;
@@ -460,10 +519,18 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
             Some(s) if !s.is_empty() => s.parse::<u64>().ok()?,
             _ => 0,
         };
+        let inline_sha = t
+            .get(4)
+            .map(|s| s.to_lowercase())
+            .filter(|h| is_hex_len(h, 64));
         let mut f = ParsedModelFile {
             name: name.clone(),
             size,
-            sha256: sha256_by_name.iter().find(|(n, _)| *n == name).map(|(_, h)| h.clone()),
+            sha256: sha256_by_name
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, h)| h.clone())
+                .or(inline_sha),
             pieces_root: None,
         };
         if let Some(pr) = t.get(3) {
@@ -475,25 +542,10 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
         files.push(f);
     }
 
-    let mut info_hash_v2: Option<String> = None;
-    let mut oap_content_id: Option<String> = None;
-    for t in by_tag("i") {
-        if let Some(v) = t.get(1) {
-            let v = v.to_lowercase();
-            if info_hash_v2.is_none() {
-                if let Some(rest) = v.strip_prefix("btmh:1220") {
-                    if is_hex_len(rest, 64) {
-                        info_hash_v2 = Some(rest.to_string());
-                        continue;
-                    }
-                }
-            }
-            if oap_content_id.is_none() && is_valid_oap_content_id(&v) {
-                oap_content_id = Some(v);
-            }
-        }
-    }
-    let model_type = if first("type").as_deref() == Some("dataset") {
+    let explicit_type = first("type");
+    let model_type = if explicit_type.as_deref() == Some("dataset")
+        || (explicit_type.is_none() && of_type.as_deref() == Some("dataset"))
+    {
         ModelType::Dataset
     } else {
         ModelType::Model
@@ -512,12 +564,23 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
         compute_oap_tree_sha256_parsed(&files)
     } else { None };
 
+    fn is_flat_hf_resolve_url(u: &str) -> bool {
+        let lower = u.trim_end_matches('/').to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("https://huggingface.co/") else {
+            return false;
+        };
+        let rest = rest.strip_prefix("datasets/").unwrap_or(rest);
+        let segs: Vec<&str> = rest.split('/').collect();
+        segs.len() == 4 && segs[2] == "resolve" && !segs[0].is_empty() && !segs[1].is_empty() && !segs[3].is_empty()
+    }
+
     let web_seed_entries: Vec<WebSeed> = by_tag("webseed")
         .iter()
         .filter(|t| t.get(1).map(|s| !s.is_empty()).unwrap_or(false))
-        .map(|t| WebSeed {
-            url: t.get(1).cloned().unwrap(),
-            flat: t.get(2).map(|s| s == "flat").unwrap_or(false),
+        .map(|t| {
+            let url = t.get(1).cloned().unwrap();
+            let flat = t.get(2).map(|s| s == "flat").unwrap_or(false) || is_flat_hf_resolve_url(&url);
+            WebSeed { url, flat }
         })
         .collect();
 
@@ -566,6 +629,7 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
         architecture: first("architecture"),
         quantization: first("quantization"),
         params: first("params"),
+        base_model: first("base_model"),
         files,
         web_seeds: web_seed_entries.iter().map(|w| w.url.clone()).collect(),
         web_seed_entries,

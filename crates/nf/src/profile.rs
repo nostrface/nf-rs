@@ -72,18 +72,127 @@ pub fn is_valid_lud16(addr: &str) -> bool {
     tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-/// Validate Monero mainnet address shape:
-/// - length 95 starting with `'4'` (standard) or `'8'` (subaddress), or
-/// - length 106 starting with `'4'` (integrated),
-/// - all characters in the Monero Base58 alphabet.
+fn keccak256(input: &[u8]) -> [u8; 32] {
+    const RC: [u64; 24] = [
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+        0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+        0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+        0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+    ];
+    const ROTC: [u32; 24] = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
+    const PILN: [usize; 24] = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
+    let rate = 136usize;
+    let mut state = [0u64; 25];
+    let pad_len = rate - (input.len() % rate);
+    let mut padded = Vec::with_capacity(input.len() + pad_len);
+    padded.extend_from_slice(input);
+    padded.resize(input.len() + pad_len, 0u8);
+    padded[input.len()] ^= 0x01;
+    let last = padded.len() - 1;
+    padded[last] ^= 0x80;
+
+    for block in padded.chunks_exact(rate) {
+        for i in 0..17 {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&block[i * 8..i * 8 + 8]);
+            state[i] ^= u64::from_le_bytes(bytes);
+        }
+        for rc in RC {
+            let mut bc = [0u64; 5];
+            for x in 0..5 {
+                bc[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+            }
+            for x in 0..5 {
+                let t = bc[(x + 4) % 5] ^ bc[(x + 1) % 5].rotate_left(1);
+                for y in (0..25).step_by(5) {
+                    state[y + x] ^= t;
+                }
+            }
+            let mut t = state[1];
+            for i in 0..24 {
+                let j = PILN[i];
+                let tmp = state[j];
+                state[j] = t.rotate_left(ROTC[i]);
+                t = tmp;
+            }
+            for y in (0..25).step_by(5) {
+                let row = [state[y], state[y + 1], state[y + 2], state[y + 3], state[y + 4]];
+                for x in 0..5 {
+                    state[y + x] ^= (!row[(x + 1) % 5]) & row[(x + 2) % 5];
+                }
+            }
+            state[0] ^= rc;
+        }
+    }
+
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&state[i].to_le_bytes());
+    }
+    out
+}
+
+fn decode_monero_base58(addr: &[u8]) -> Option<Vec<u8>> {
+    const ENCODED_SIZES: [usize; 9] = [0, 2, 3, 5, 6, 7, 9, 10, 11];
+    let full_blocks = addr.len() / 11;
+    let rem_chars = addr.len() % 11;
+    let rem_bytes = ENCODED_SIZES.iter().position(|&c| c == rem_chars)?;
+    let mut out = vec![0u8; full_blocks * 8 + rem_bytes];
+    let mut out_pos = 0usize;
+
+    let mut decode_block = |chunk: &[u8], byte_len: usize| -> Option<()> {
+        let mut num: u128 = 0;
+        for &ch in chunk {
+            let digit = MONERO_BASE58.iter().position(|&b| b == ch)? as u128;
+            num = num.checked_mul(58)?.checked_add(digit)?;
+        }
+        if byte_len < 16 && num >= (1u128 << (byte_len * 8)) {
+            return None;
+        }
+        for i in (0..byte_len).rev() {
+            out[out_pos + i] = (num & 0xff) as u8;
+            num >>= 8;
+        }
+        out_pos += byte_len;
+        Some(())
+    };
+
+    for b in 0..full_blocks {
+        decode_block(&addr[b * 11..b * 11 + 11], 8)?;
+    }
+    if rem_chars > 0 {
+        decode_block(&addr[full_blocks * 11..], rem_bytes)?;
+    }
+    Some(out)
+}
+
+/// Validate Monero mainnet address including Base58 block decoding, network
+/// byte (18 standard, 42 subaddress, 19 integrated), and 4-byte Keccak-256 checksum.
 pub fn is_valid_monero_address(addr: &str) -> bool {
-    let bytes = addr.as_bytes();
+    let trimmed = addr.trim();
+    let bytes = trimmed.as_bytes();
     let valid_shape = match bytes.len() {
         95 => matches!(bytes[0], b'4' | b'8'),
         106 => bytes[0] == b'4',
         _ => false,
     };
-    valid_shape && bytes.iter().all(|b| MONERO_BASE58.contains(b))
+    if !valid_shape || !bytes.iter().all(|b| MONERO_BASE58.contains(b)) {
+        return false;
+    }
+    let Some(decoded) = decode_monero_base58(bytes) else {
+        return false;
+    };
+    let net_byte = decoded[0];
+    let valid_net = (decoded.len() == 69 && (net_byte == 18 || net_byte == 42))
+        || (decoded.len() == 77 && net_byte == 19);
+    if !valid_net {
+        return false;
+    }
+    let split = decoded.len() - 4;
+    let hash = keccak256(&decoded[..split]);
+    decoded[split..] == hash[..4]
 }
 
 /// Validate an HTTPS URL (`--website`, `--picture`).
@@ -644,11 +753,15 @@ mod tests {
         assert_eq!(VALID_SUBADDR_95.len(), 95);
         assert!(is_valid_monero_address(VALID_SUBADDR_95));
 
-        let standard_95 = format!("4{}", "A".repeat(94));
-        assert!(is_valid_monero_address(&standard_95));
+        let standard_95 = "43inkCWJ83EAmHxX8AxdozHUs8J3p9VnLQCSJ4rwHWtkWv1TLuRsscpddYRdxcioic1MtiqRqdP8x85TtcMWHtuiAGgCKKu";
+        assert!(is_valid_monero_address(standard_95));
 
-        let integrated_106 = format!("4{}", "9".repeat(105));
-        assert!(is_valid_monero_address(&integrated_106));
+        let integrated_106 = "4DTfjsYiHyFAw2qWoDNok1Hec1HirZfiMQNBB4XyhgpmX5kLLaUJ3YqddadcpqeNP71Xdbq6t3Z4y8FCmc2Yi4qjExmwNxBtvp5EvFVSon";
+        assert!(is_valid_monero_address(integrated_106));
+
+        // Corrupted checksum (valid length & Base58 alphabet, wrong Keccak-256 tail)
+        let bad_checksum = format!("{}v", &standard_95[..94]);
+        assert!(!is_valid_monero_address(&bad_checksum));
 
         // Invalid prefix (stagenet/testnet/etc.)
         let wrong_prefix_95 = format!("5{}", "A".repeat(94));

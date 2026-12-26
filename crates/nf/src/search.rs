@@ -59,6 +59,11 @@ fn search_hit_json(parsed: &nf_core::nip35::ParsedModelEvent) -> Value {
             .unwrap()
             .insert("oapContentId".into(), json!(oap_id));
     }
+    if let Some(ref bm) = parsed.base_model {
+        v.as_object_mut()
+            .unwrap()
+            .insert("baseModel".into(), json!(bm));
+    }
     v
 }
 

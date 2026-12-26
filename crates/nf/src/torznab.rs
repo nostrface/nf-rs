@@ -68,15 +68,21 @@ pub fn build_caps_xml() -> String {
 pub fn build_search_xml(items: &[TorznabItem]) -> String {
     let mut lines: Vec<String> = Vec::new();
     for it in items {
-        let mut attrs = vec![
-            format!("      <attr name=\"infohash\">{}</attr>", xml_escape(&it.info_hash)),
-            format!("      <attr name=\"modelId\">{}</attr>", xml_escape(&it.model_id)),
+        let mut pairs: Vec<(&str, String)> = vec![
+            ("infohash", it.info_hash.clone()),
+            ("modelId", it.model_id.clone()),
         ];
         if let Some(l) = &it.license {
-            attrs.push(format!("      <attr name=\"license\">{}</attr>", xml_escape(l)));
+            pairs.push(("license", l.clone()));
         }
         if let Some(s) = &it.sha256 {
-            attrs.push(format!("      <attr name=\"sha256\">{}</attr>", xml_escape(s)));
+            pairs.push(("sha256", s.clone()));
+        }
+        let mut attrs: Vec<String> = Vec::with_capacity(pairs.len() * 2);
+        for (k, v) in pairs {
+            let esc = xml_escape(&v);
+            attrs.push(format!("      <torznab:attr name=\"{k}\" value=\"{esc}\" />"));
+            attrs.push(format!("      <attr name=\"{k}\">{esc}</attr>"));
         }
         lines.push(format!(
             "    <item>\n      <title>{}</title>\n      <guid isPermaLink=\"false\">{}</guid>\n      <link>{}</link>\n      <comments>{}</comments>\n      <pubDate>{}</pubDate>\n      <size>{}</size>\n      <enclosure url=\"{}\" length=\"{}\" type=\"application/x-bittorrent\" />\n      <category xbtid=\"{}\" name=\"AI Models\" />\n{}\n    </item>",
@@ -94,7 +100,7 @@ pub fn build_search_xml(items: &[TorznabItem]) -> String {
     }
     let mut out = vec![
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>".to_string(),
-        "<rss version=\"2.0\" xmlns:attr=\"http://www.newznab.com/DTD/2010/feeds/attributes/\">".to_string(),
+        "<rss version=\"2.0\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\" xmlns:attr=\"http://www.newznab.com/DTD/2010/feeds/attributes/\">".to_string(),
         "  <channel>".to_string(),
         "    <title>NostrFace</title>".to_string(),
         "    <description>Nostr-native open-weight model index (NIP-35 kind 2003)</description>".to_string(),
@@ -146,14 +152,19 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 pub fn filter_items(items: &[TorznabItem], query: &str) -> Vec<TorznabItem> {
-    if query.is_empty() {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
         return items.to_vec();
     }
-    let q = query.to_lowercase();
     items
         .iter()
         .filter(|it| {
-            it.title.to_lowercase().contains(&q) || it.model_id.to_lowercase().contains(&q)
+            let hay = format!("{} {}", it.title.to_lowercase(), it.model_id.to_lowercase());
+            tokens.iter().all(|tok| hay.contains(tok))
         })
         .cloned()
         .collect()
@@ -216,7 +227,7 @@ pub fn handle_api_request_with(
         Some((p, q)) => (p, q),
         None => (path, ""),
     };
-    if pathname != "/api" {
+    if pathname != "/api" && pathname != "/api/torznab" {
         return (
             serde_json::to_string(&json!({
                 "ok": false,

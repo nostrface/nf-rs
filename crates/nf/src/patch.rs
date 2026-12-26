@@ -379,7 +379,7 @@ pub fn run_patch_publish(
             "zlibSize": inspected.zlib_bytes.len(),
             "qrReady": inspected.qr_ready,
             "sha256": inspected.sha256,
-            "relaysAccepted": if res.accepted { opts.relays.len() } else { 0 },
+            "relaysAccepted": res.accepted_by.len(),
         }),
     );
     Ok(if res.accepted { 0 } else { 1 })
@@ -622,7 +622,13 @@ pub fn run_patch_apply(
                         r1.layer
                     )
                 })?;
-            model_resolved.join(&wm[matched])
+            let rel_shard = &wm[matched];
+            crate::download::safe_join(&model_resolved, rel_shard).ok_or_else(|| {
+                format!(
+                    "patch apply: unsafe shard path \"{}\" in model.safetensors.index.json escapes model directory",
+                    rel_shard
+                )
+            })?
         } else {
             model_resolved.join("model.safetensors")
         };

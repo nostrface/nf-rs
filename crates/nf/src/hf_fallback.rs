@@ -476,6 +476,7 @@ pub fn hf_import_to_synthetic_event(imp: &HfImport) -> (ParsedModelEvent, HashMa
         architecture: imp.architecture.clone(),
         quantization: None,
         params: imp.params.clone(),
+        base_model: None,
         files,
         web_seeds,
         web_seed_entries,

@@ -708,8 +708,12 @@ pub fn systemd_startup_note(systemctl_ok: bool) -> Option<String> {
     }
 }
 
-#[allow(dead_code)]
 fn resolve_nf_binary() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if exe.is_file() {
+            return exe.to_string_lossy().to_string();
+        }
+    }
     let home = std::env::var("HOME").unwrap_or_default();
     let local_bin = Path::new(&home).join(".local").join("bin").join("nf");
     if local_bin.exists() {
@@ -725,7 +729,8 @@ fn resolve_nf_binary() -> String {
 /// and best-effort loads it. Returns {installed, platform, path?, note?}.
 pub fn install_autostart(cfg: &PledgeConfig, home: Option<&str>) -> StartupResult {
     let platform = std::env::consts::OS;
-    let args = autostart_args(cfg);
+    let mut args = vec![resolve_nf_binary()];
+    args.extend(autostart_args(cfg));
     let home_dir = home_home(home);
     match platform {
         "macos" => {

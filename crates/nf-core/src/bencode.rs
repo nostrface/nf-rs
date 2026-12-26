@@ -151,7 +151,16 @@ impl BValue {
 
 /// Decode one bencode value at `buf[pos..]`, returning the value and the
 /// offset just past it.
+const MAX_BENCODE_DEPTH: usize = 64;
+
 pub fn bdecode_at(buf: &[u8], pos: usize) -> Result<(BValue, usize), String> {
+    bdecode_at_depth(buf, pos, 0)
+}
+
+fn bdecode_at_depth(buf: &[u8], pos: usize, depth: usize) -> Result<(BValue, usize), String> {
+    if depth > MAX_BENCODE_DEPTH {
+        return Err("bencode: maximum nesting depth exceeded".into());
+    }
     match buf.get(pos) {
         Some(b'i') => {
             let end = buf[pos..]
@@ -166,7 +175,7 @@ pub fn bdecode_at(buf: &[u8], pos: usize) -> Result<(BValue, usize), String> {
             let mut out = Vec::new();
             let mut i = pos + 1;
             while buf.get(i) != Some(&b'e') {
-                let (v, n) = bdecode_at(buf, i)?;
+                let (v, n) = bdecode_at_depth(buf, i, depth + 1)?;
                 out.push(v);
                 i = n;
             }
@@ -179,12 +188,12 @@ pub fn bdecode_at(buf: &[u8], pos: usize) -> Result<(BValue, usize), String> {
             let mut out = Vec::new();
             let mut i = pos + 1;
             while buf.get(i) != Some(&b'e') {
-                let (k, n) = bdecode_at(buf, i)?;
+                let (k, n) = bdecode_at_depth(buf, i, depth + 1)?;
                 let kb = match &k {
                     BValue::Bytes(b) => b.clone(),
                     _ => return Err("bencode: dict key not a string".into()),
                 };
-                let (v, n2) = bdecode_at(buf, n)?;
+                let (v, n2) = bdecode_at_depth(buf, n, depth + 1)?;
                 out.push((String::from_utf8_lossy(&kb).into_owned(), v));
                 i = n2;
             }

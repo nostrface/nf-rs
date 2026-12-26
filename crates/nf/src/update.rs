@@ -139,18 +139,36 @@ fn write_cache(path: &Path, cache: &CacheFile) {
     }
 }
 
+fn configured_proxy_url() -> Option<String> {
+    for k in ["NF_NOSTR_PROXY", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn resolve_latest(flavor: &str, releases_url: Option<&str>, timeout: Duration) -> Result<String, String> {
     let url = releases_url
         .map(|s| s.to_string())
         .or_else(|| std::env::var("NF_RELEASES_URL").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_string());
 
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(timeout))
-            .build(),
-    );
+    let proxy = configured_proxy_url()
+        .as_deref()
+        .map(|raw| raw.replace("socks5h://", "socks5://"))
+        .and_then(|p| ureq::Proxy::new(&p).ok());
+
+    let mut cfg_builder = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout));
+    if let Some(ref p) = proxy {
+        cfg_builder = cfg_builder.proxy(Some(p.clone()));
+    }
+    let agent = ureq::Agent::new_with_config(cfg_builder.build());
 
     // 1. Primary: edge-cached nostrface.co/api/releases
     if let Ok(mut resp) = agent.get(&url).header("User-Agent", USER_AGENT).call() {
@@ -173,13 +191,14 @@ pub fn resolve_latest(flavor: &str, releases_url: Option<&str>, timeout: Duratio
     } else {
         "nostrface/nf-rs"
     };
-    let no_redir = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(timeout))
-            .build(),
-    );
+    let mut no_redir_builder = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(timeout));
+    if let Some(p) = proxy {
+        no_redir_builder = no_redir_builder.proxy(Some(p));
+    }
+    let no_redir = ureq::Agent::new_with_config(no_redir_builder.build());
     let gh_url = format!("https://github.com/{repo}/releases/latest");
     let resp = no_redir
         .head(&gh_url)
@@ -218,6 +237,12 @@ pub fn check_passive(current_version: &str, flavor: &str) {
         if now.saturating_sub(cached.checked_at) < CHECK_INTERVAL_SECS {
             return;
         }
+    }
+    if std::env::var("NF_NOSTR_PROXY")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return;
     }
 
     let flavor_owned = flavor.to_string();

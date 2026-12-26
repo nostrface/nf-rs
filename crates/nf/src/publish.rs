@@ -81,24 +81,46 @@ pub fn run_publish(
             .map(|m| m.repo_type == nf_core::hf::HfRepoType::Dataset)
             .unwrap_or(false);
 
-    // collect files in sorted order
+    // collect files recursively in deterministic sorted POSIX relative-path order (skipping dotfiles/.git)
+    fn walk_publish_dir(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, std::path::PathBuf, u64)>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let fname_str = fname.to_string_lossy();
+            if fname_str.starts_with('.') || fname_str == "__pycache__" {
+                continue;
+            }
+            let p = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                walk_publish_dir(base, &p, out)?;
+            } else if ft.is_file() {
+                let len = entry.metadata()?.len();
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap_or(&p)
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((rel, p, len));
+            }
+        }
+        Ok(())
+    }
+
+    let mut discovered: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+    walk_publish_dir(&root, &root, &mut discovered)?;
+    discovered.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut files: Vec<nf_core::hybrid::HybridFileSource> = Vec::new();
     let mut total_size = 0u64;
     let mut local_files: Vec<(String, u64)> = Vec::new();
-    let entries = std::fs::read_dir(&root)?;
-    let mut sorted: Vec<_> = entries.flatten().collect();
-    sorted.sort_by_key(|e| e.file_name());
-    for entry in sorted {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let len = std::fs::metadata(&p)?.len();
+    for (rel_name, p, len) in discovered {
         total_size += len;
-        let name = p.file_name().unwrap().to_string_lossy().to_string();
-        local_files.push((name.clone(), len));
+        local_files.push((rel_name.clone(), len));
         files.push(nf_core::hybrid::HybridFileSource {
-            path: name,
+            path: rel_name,
             source: nf_core::hybrid::FileSource::Path(p),
             length: None,
         });

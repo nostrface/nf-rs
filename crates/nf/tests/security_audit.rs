@@ -163,3 +163,39 @@ fn l7_verify_fails_closed_on_no_hash_published() {
     assert_eq!(v["summary"]["noHashPublished"], 1);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn audit_wave2_base_model_safetensors_and_safe_join() {
+    let sk = [0x44u8; 32];
+    let ev = make_event(
+        &sk,
+        "acme/derived",
+        &"ee".repeat(20),
+        vec![vec!["base_model".into(), "meta-llama/Llama-3.3-70B".into()]],
+    );
+    assert_eq!(
+        ev.base_model.as_deref(),
+        Some("meta-llama/Llama-3.3-70B")
+    );
+
+    // safe_join blocks ../ shard traversal (CLI-RS-01)
+    let base = std::env::temp_dir();
+    assert!(nf::download::safe_join(&base, "../escape.safetensors").is_none());
+
+    // parse_safetensors_header rejects overlapping data_offsets and shape*dtype mismatch
+    let mk_st = |hdr: &str| -> Vec<u8> {
+        let hb = hdr.as_bytes();
+        let mut out = Vec::with_capacity(8 + hb.len() + 32);
+        out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        out.extend_from_slice(hb);
+        out.resize(8 + hb.len() + 32, 0u8);
+        out
+    };
+    let overlap = mk_st(
+        r#"{"a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"b":{"dtype":"F32","shape":[4],"data_offsets":[8,24]}}"#,
+    );
+    assert!(nf_core::patch::parse_safetensors_header(&overlap).is_err());
+
+    let shape_mismatch = mk_st(r#"{"a":{"dtype":"F32","shape":[4],"data_offsets":[0,8]}}"#);
+    assert!(nf_core::patch::parse_safetensors_header(&shape_mismatch).is_err());
+}

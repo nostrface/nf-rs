@@ -40,12 +40,39 @@ pub fn run_scrape(
     transport: &dyn RelayTransport,
     out: &mut dyn Write,
 ) -> Res<i32> {
+    let author_set: std::collections::HashSet<String> = input
+        .authors
+        .iter()
+        .map(|a| crate::cross_seed::normalize_author_key(a))
+        .filter(|a| !a.is_empty())
+        .collect();
+    if !input.authors.is_empty() && author_set.is_empty() {
+        return Err("scrape: invalid --author pubkey".into());
+    }
     let model_events = query_model_events(transport, &input.relays, json!({}), 30_000)?;
     let mut results: Vec<Value> = Vec::new();
     let mut models: Vec<nf_core::nip35::ParsedModelEvent> = Vec::new();
     for parsed in model_events {
         if let Some(id) = &input.model_id {
             if parsed.model_id != *id {
+                continue;
+            }
+        }
+        if !author_set.is_empty()
+            && !author_set.contains(&parsed.event.pubkey.to_ascii_lowercase())
+        {
+            continue;
+        }
+        if let Some(ref want_rev) = input.revision {
+            let ok = match parsed.revision.as_deref() {
+                Some(r) => {
+                    r.eq_ignore_ascii_case(want_rev)
+                        || (want_rev.len() >= 7
+                            && r.to_ascii_lowercase().starts_with(&want_rev.to_ascii_lowercase()))
+                }
+                None => false,
+            };
+            if !ok {
                 continue;
             }
         }

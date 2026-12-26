@@ -98,12 +98,25 @@ fn parse_ws_host_port(url: &str) -> Result<(String, u16), String> {
     }
 }
 
-fn connect_with_timeout(
-    url: &str,
-    timeout: Duration,
-) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
-    let (host, port) = parse_ws_host_port(url)?;
-    let mut addrs: Vec<_> = (host.as_str(), port)
+fn active_relay_proxy() -> Option<String> {
+    for k in ["NF_NOSTR_PROXY", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+fn dial_tcp_addrs(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let mut addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("dns {host}:{port}: {e}"))?
         .collect();
@@ -114,17 +127,128 @@ fn connect_with_timeout(
     let per_addr = (timeout / (addrs.len().min(3) as u32))
         .clamp(Duration::from_millis(800), Duration::from_millis(2500));
     let mut last_err = String::from("connect failed");
-    let mut tcp = None;
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, per_addr) {
-            Ok(s) => {
-                tcp = Some(s);
-                break;
-            }
+            Ok(s) => return Ok(s),
             Err(e) => last_err = e.to_string(),
         }
     }
-    let stream = tcp.ok_or_else(|| format!("tcp {host}:{port}: {last_err}"))?;
+    Err(format!("tcp {host}:{port}: {last_err}"))
+}
+
+fn connect_via_proxy(
+    proxy_raw: &str,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    use std::io::{Read, Write};
+    let (scheme, rest) = proxy_raw
+        .split_once("://")
+        .ok_or_else(|| format!("invalid proxy URL: {proxy_raw}"))?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    let default_p = if scheme.starts_with("socks5") { 1080u16 } else { 8080u16 };
+    let (p_host, p_port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, p.parse::<u16>().map_err(|_| format!("invalid proxy port in {proxy_raw}"))?)
+    } else {
+        (authority, default_p)
+    };
+
+    let mut stream = dial_tcp_addrs(p_host, p_port, timeout)?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    match scheme.to_ascii_lowercase().as_str() {
+        "socks5" | "socks5h" => {
+            if target_host.len() > 255 {
+                return Err("socks5: target hostname exceeds 255 bytes".into());
+            }
+            stream
+                .write_all(&[0x05, 0x01, 0x00])
+                .map_err(|e| format!("socks5 greeting write: {e}"))?;
+            let mut greet = [0u8; 2];
+            stream
+                .read_exact(&mut greet)
+                .map_err(|e| format!("socks5 greeting read: {e}"))?;
+            if greet != [0x05, 0x00] {
+                return Err(format!("socks5 greeting rejected ({greet:?})"));
+            }
+            let mut req = Vec::with_capacity(7 + target_host.len());
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, target_host.len() as u8]);
+            req.extend_from_slice(target_host.as_bytes());
+            req.extend_from_slice(&target_port.to_be_bytes());
+            stream
+                .write_all(&req)
+                .map_err(|e| format!("socks5 connect write: {e}"))?;
+            let mut hdr = [0u8; 4];
+            stream
+                .read_exact(&mut hdr)
+                .map_err(|e| format!("socks5 connect read: {e}"))?;
+            if hdr[0] != 0x05 || hdr[1] != 0x00 {
+                return Err(format!("socks5 connect failed (rep={})", hdr[1]));
+            }
+            let skip = match hdr[3] {
+                0x01 => 4 + 2,
+                0x04 => 16 + 2,
+                0x03 => {
+                    let mut len_b = [0u8; 1];
+                    stream.read_exact(&mut len_b).map_err(|e| format!("socks5 atyp len: {e}"))?;
+                    (len_b[0] as usize) + 2
+                }
+                other => return Err(format!("socks5 unsupported atyp {other}")),
+            };
+            let mut tail = vec![0u8; skip];
+            stream
+                .read_exact(&mut tail)
+                .map_err(|e| format!("socks5 bound addr read: {e}"))?;
+            Ok(stream)
+        }
+        "http" => {
+            let connect_req = format!(
+                "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n\r\n"
+            );
+            stream
+                .write_all(connect_req.as_bytes())
+                .map_err(|e| format!("http proxy CONNECT write: {e}"))?;
+            let mut resp = Vec::with_capacity(256);
+            let mut b = [0u8; 1];
+            while !resp.ends_with(b"\r\n\r\n") {
+                if resp.len() >= 8192 {
+                    return Err("http proxy CONNECT header too large".into());
+                }
+                stream
+                    .read_exact(&mut b)
+                    .map_err(|e| format!("http proxy CONNECT read: {e}"))?;
+                resp.push(b[0]);
+            }
+            let status_line = String::from_utf8_lossy(&resp);
+            if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+                return Err(format!(
+                    "http proxy CONNECT rejected: {}",
+                    status_line.lines().next().unwrap_or("unknown")
+                ));
+            }
+            Ok(stream)
+        }
+        other => Err(format!("unsupported proxy scheme \"{other}\" (expected socks5, socks5h, or http)")),
+    }
+}
+
+fn connect_with_timeout(
+    url: &str,
+    timeout: Duration,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    let (host, port) = parse_ws_host_port(url)?;
+    let stream = if !is_loopback_host(&host) {
+        if let Some(proxy_url) = active_relay_proxy() {
+            connect_via_proxy(&proxy_url, &host, port, timeout)?
+        } else {
+            dial_tcp_addrs(&host, port, timeout)?
+        }
+    } else {
+        dial_tcp_addrs(&host, port, timeout)?
+    };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let _ = stream.set_nodelay(true);

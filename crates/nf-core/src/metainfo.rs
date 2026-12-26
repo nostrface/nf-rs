@@ -74,6 +74,12 @@ pub fn create_info_dict(options: &MetainfoOptions) -> Result<Bencodable, String>
 pub fn create_metainfo(options: &MetainfoOptions) -> Result<Vec<u8>, String> {
     let mut root = Bencodable::Dict(Vec::new());
     root.set("info", create_info_dict(options)?);
+    if !options.url_list.is_empty() {
+        root.set(
+            "url-list",
+            Bencodable::List(options.url_list.iter().map(|u| Bencodable::Str(u.clone())).collect()),
+        );
+    }
     if let Some(c) = &options.comment {
         root.set("comment", Bencodable::Str(c.clone()));
     }

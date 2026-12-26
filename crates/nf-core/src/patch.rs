@@ -350,6 +350,16 @@ fn is_lora_tensor_name(name: &str) -> bool {
         || lower.contains("lora_up")
 }
 
+fn safetensors_dtype_bytes(dtype: &str) -> Option<usize> {
+    match dtype.to_ascii_uppercase().as_str() {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => Some(1),
+        "F16" | "BF16" | "I16" | "U16" => Some(2),
+        "F32" | "I32" | "U32" => Some(4),
+        "F64" | "I64" | "U64" => Some(8),
+        _ => None,
+    }
+}
+
 /// Strictly parse and validate a `.safetensors` binary header and classify
 /// its patch format (`rank1-q4`, `lora`, `steering`, or generic `safetensors`).
 pub fn parse_safetensors_header(raw: &[u8]) -> Result<ParsedSafetensorsHeader, String> {
@@ -418,12 +428,30 @@ pub fn parse_safetensors_header(raw: &[u8]) -> Result<ParsedSafetensorsHeader, S
         let (Some(dtype), Some(shape), Some(offsets)) = (dtype, shape, offsets) else {
             return Err(format!("Malformed safetensors descriptor for \"{name}\""));
         };
+        let Some(elem_bytes) = safetensors_dtype_bytes(&dtype) else {
+            return Err(format!("Unsupported safetensors dtype \"{dtype}\" for \"{name}\""));
+        };
+        let byte_length = offsets[1] - offsets[0];
+        let mut elem_count = 1usize;
+        for &dim in &shape {
+            elem_count = elem_count
+                .checked_mul(dim)
+                .ok_or_else(|| format!("Safetensors shape overflow for \"{name}\""))?;
+        }
+        let expected_bytes = elem_count
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Safetensors byte size overflow for \"{name}\""))?;
+        if expected_bytes != byte_length {
+            return Err(format!(
+                "Safetensors byte length mismatch for \"{name}\" (shape*{dtype}={expected_bytes}, offsets={byte_length})"
+            ));
+        }
         tensors.push(SafetensorsTensorInfo {
             name: name.clone(),
-            dtype,
+            dtype: dtype.to_ascii_uppercase(),
             shape,
             data_offsets: offsets,
-            byte_length: offsets[1] - offsets[0],
+            byte_length,
         });
         let layer = extract_layer_name(name);
         if !layer.is_empty() && layer_seen.insert(layer.clone()) {
@@ -433,6 +461,18 @@ pub fn parse_safetensors_header(raw: &[u8]) -> Result<ParsedSafetensorsHeader, S
 
     if tensors.is_empty() {
         return Err("Safetensors file contains no tensors".into());
+    }
+
+    let mut non_empty: Vec<&SafetensorsTensorInfo> =
+        tensors.iter().filter(|t| t.byte_length > 0).collect();
+    non_empty.sort_by_key(|t| t.data_offsets[0]);
+    for win in non_empty.windows(2) {
+        if win[1].data_offsets[0] < win[0].data_offsets[1] {
+            return Err(format!(
+                "Overlapping safetensors data_offsets between \"{}\" and \"{}\"",
+                win[0].name, win[1].name
+            ));
+        }
     }
 
     // Detect rank1-q4 triplets (`<layer>::u_q4`, `<layer>::v_q4`, `<layer>::scales`)

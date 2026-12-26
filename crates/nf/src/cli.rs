@@ -53,6 +53,12 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
     let cmd: Option<&String> = argv.first();
     let rest = if argv.len() > 1 { &argv[1..] } else { &[] };
     let args = parse_args(rest);
+    if let Some(np) = flag(&args, "nostr-proxy") {
+        let trimmed = np.trim();
+        if !trimmed.is_empty() {
+            std::env::set_var("NF_NOSTR_PROXY", trimmed);
+        }
+    }
 
     // Global and per-command help interception before subcommand dispatch.
     if cmd.is_none() || matches!(cmd.unwrap().as_str(), "--help" | "-h") {
@@ -130,7 +136,20 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                 Some(m) => m.clone(),
                 None => return Err(usage().into()),
             };
-            let dir = flag(&args, "dir").unwrap_or_else(|| ".".to_string());
+            let dir = flag(&args, "dir").unwrap_or_else(|| {
+                let clean = model_id
+                    .trim()
+                    .trim_matches('/')
+                    .strip_prefix("datasets/")
+                    .or_else(|| model_id.trim().trim_matches('/').strip_prefix("models/"))
+                    .unwrap_or_else(|| model_id.trim().trim_matches('/'));
+                let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..").collect();
+                if parts.len() == 2 && !clean.starts_with("http://") && !clean.starts_with("https://") {
+                    format!("./{}/{}", parts[0], parts[1])
+                } else {
+                    ".".to_string()
+                }
+            });
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
             crate::download::run_download_with_opts(
