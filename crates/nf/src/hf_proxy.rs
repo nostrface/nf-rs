@@ -59,6 +59,8 @@ pub struct HfProxyOptions {
     pub ui_enabled: bool,
     /// Automatically open the user's browser to `/ui` on startup (default false)
     pub open_browser: bool,
+    /// Optional embedded local SQLite relay `(port, lan)` to start automatically with `nf ui`
+    pub local_relay_autostart: Option<(u16, bool)>,
     pub engine_options: EngineOptions,
 }
 
@@ -78,6 +80,7 @@ impl Default for HfProxyOptions {
             cache_ttl_ms: 30_000,
             ui_enabled: false,
             open_browser: false,
+            local_relay_autostart: None,
             engine_options: EngineOptions {
                 dht: true,
                 ..Default::default()
@@ -879,6 +882,11 @@ fn start_hf_proxy_server_with_relays(
             Arc::clone(&shared_relays),
             None,
         ));
+        if let Some((lr_port, lr_lan)) = opts.local_relay_autostart {
+            if let Err(e) = u.start_local_relay(lr_port, lr_lan) {
+                eprintln!("[nf ui] failed to start --local-relay on port {lr_port}: {e}");
+            }
+        }
         crate::ui::resume_persisted_services(&u);
         Some(u)
     } else {

@@ -641,6 +641,19 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             let eng_opts = engine_options(&args)?;
             let peer_timeout_ms = duration_flag(&args, "peer-timeout")?.unwrap_or(10_000);
             let stall_timeout_ms = duration_flag(&args, "stall-timeout")?.unwrap_or(30_000);
+            let local_relay_autostart = if has_flag(&args, "local-relay")
+                || has_flag(&args, "local-relay-lan")
+                || flag(&args, "local-relay-port").is_some()
+            {
+                let lr_port: u16 = flag(&args, "local-relay-port")
+                    .unwrap_or_else(|| crate::ui::DEFAULT_LOCAL_RELAY_PORT.to_string())
+                    .trim()
+                    .parse()
+                    .map_err(|_| "ui: --local-relay-port must be 1-65535".to_string())?;
+                Some((lr_port, has_flag(&args, "local-relay-lan")))
+            } else {
+                None
+            };
             crate::hf_proxy::run_hf_proxy_server(
                 crate::hf_proxy::HfProxyOptions {
                     host,
@@ -656,6 +669,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     cache_ttl_ms: 30_000,
                     ui_enabled: true,
                     open_browser: !has_flag(&args, "no-open"),
+                    local_relay_autostart,
                     engine_options: eng_opts,
                 },
                 transport,
@@ -689,6 +703,20 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             let eng_opts = engine_options(&args)?;
             let peer_timeout_ms = duration_flag(&args, "peer-timeout")?.unwrap_or(10_000);
             let stall_timeout_ms = duration_flag(&args, "stall-timeout")?.unwrap_or(30_000);
+            let local_relay_autostart = if ui_enabled
+                && (has_flag(&args, "local-relay")
+                    || has_flag(&args, "local-relay-lan")
+                    || flag(&args, "local-relay-port").is_some())
+            {
+                let lr_port: u16 = flag(&args, "local-relay-port")
+                    .unwrap_or_else(|| crate::ui::DEFAULT_LOCAL_RELAY_PORT.to_string())
+                    .trim()
+                    .parse()
+                    .map_err(|_| "serve: --local-relay-port must be 1-65535".to_string())?;
+                Some((lr_port, has_flag(&args, "local-relay-lan")))
+            } else {
+                None
+            };
             crate::hf_proxy::run_hf_proxy_server(
                 crate::hf_proxy::HfProxyOptions {
                     host,
@@ -704,11 +732,104 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     cache_ttl_ms: 30_000,
                     ui_enabled,
                     open_browser: false,
+                    local_relay_autostart,
                     engine_options: eng_opts,
                 },
                 transport,
                 out,
             )
+        }
+        "relay" => {
+            let port: u16 = flag(&args, "port")
+                .unwrap_or_else(|| crate::ui::DEFAULT_LOCAL_RELAY_PORT.to_string())
+                .trim()
+                .parse()
+                .map_err(|_| "relay: --port must be an integer 0-65535".to_string())?;
+            let host = flag(&args, "host").unwrap_or_else(|| "127.0.0.1".to_string());
+            let data_path = flag(&args, "data")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    crate::pledge::default_data_dir(None)
+                        .join("relay")
+                        .join("events.db")
+                });
+            let do_sync = has_flag(&args, "sync");
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("relay runtime: {e}"))?;
+            let handle = rt.block_on(nf_relay::start_relay(nf_relay::RelayConfig {
+                host: host.clone(),
+                port,
+                data_path: Some(data_path.clone()),
+                ..Default::default()
+            }))?;
+            if do_sync {
+                eprintln!("[nf relay] mirroring public catalog from /snapshot.json…");
+                let agent = ureq::Agent::new_with_config(
+                    ureq::Agent::config_builder()
+                        .timeout_global(Some(std::time::Duration::from_secs(60)))
+                        .http_status_as_error(false)
+                        .build(),
+                );
+                for def in crate::util::DEFAULT_CLI_RELAYS {
+                    if let Some(http_base) = crate::relay::ws_to_http_base_url(def) {
+                        let url = format!("{http_base}/snapshot.json");
+                        if let Ok(mut resp) = agent
+                            .get(&url)
+                            .header("User-Agent", "nostrface-nf/0.8")
+                            .call()
+                        {
+                            if (200..300).contains(&resp.status().as_u16()) {
+                                if let Ok(text) = resp
+                                    .body_mut()
+                                    .with_config()
+                                    .limit(192 * 1024 * 1024)
+                                    .read_to_string()
+                                {
+                                    if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                                        let mut evs = Vec::new();
+                                        for k in ["models", "health"] {
+                                            if let Some(arr) = doc.get(k).and_then(|v| v.as_array()) {
+                                                for item in arr {
+                                                    if let Ok(ev) = serde_json::from_value::<nf_core::Event>(item.clone()) {
+                                                        evs.push(ev);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Ok((ins, _)) = handle.ingest_batch(&evs) {
+                                            let (tot, arch) = handle.counts();
+                                            eprintln!("[nf relay] mirrored +{ins} events ({arch} archives, {tot} total)");
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (total_events, total_archives) = handle.counts();
+            write_json_compact(
+                out,
+                &json!({
+                    "ok": true,
+                    "url": handle.url,
+                    "host": host,
+                    "port": handle.port,
+                    "dbPath": data_path.to_string_lossy(),
+                    "storedEvents": total_events,
+                    "storedArchives": total_archives,
+                }),
+            );
+            let _ = writeln!(out);
+            let _ = out.flush();
+            rt.block_on(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                handle.close().await;
+            });
+            Ok(0)
         }
         _ => {
             let _ = writeln!(io::stderr(), "{}", usage());

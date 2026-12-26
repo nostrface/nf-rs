@@ -475,6 +475,97 @@ impl RelayStore {
         self.db_path.as_deref()
     }
 
+    /// Return `(total_events, kind_2003_archives)` currently stored in SQLite.
+    pub fn counts(&self) -> (usize, usize) {
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind = 2003 THEN 1 ELSE 0 END), 0) FROM events",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)),
+            )
+            .map_err(|e| format!("sqlite counts: {e}"))
+        })
+        .unwrap_or((0, 0))
+    }
+
+    /// Verify and ingest a batch of events inside a single SQLite transaction
+    /// (used for fast ~1-2s local catalog mirroring from `/snapshot.json`).
+    pub fn ingest_batch(&self, events: &[Event]) -> Result<(usize, usize), String> {
+        if events.is_empty() {
+            return Ok((0, 0));
+        }
+        let now = now_secs();
+        let mut prepared: Vec<(&Event, String)> = Vec::with_capacity(events.len());
+        let mut skipped = 0usize;
+        for ev in events {
+            if is_ephemeral_kind(ev.kind) || !is_allowed_stored_kind(ev.kind) {
+                skipped += 1;
+                continue;
+            }
+            if ev.created_at > now.saturating_add(MAX_FUTURE_SKEW_SEC) {
+                skipped += 1;
+                continue;
+            }
+            let Ok(compact_raw) = serde_json::to_string(ev) else {
+                skipped += 1;
+                continue;
+            };
+            if compact_raw.len() > max_event_bytes_for_kind(ev.kind) || !verify_event(ev) {
+                skipped += 1;
+                continue;
+            }
+            prepared.push((ev, compact_raw));
+        }
+
+        let mut guard = self.writer.lock().unwrap();
+        let tx = guard
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("sqlite batch tx: {e}"))?;
+        let mut inserted = 0usize;
+        let mut touched_groups: HashSet<RetentionGroup> = HashSet::new();
+        let mut new_participants: Vec<String> = Vec::new();
+        let mut had_deletion = false;
+
+        for (ev, raw_json) in &prepared {
+            if validate_stored_event_structure(ev, Some(&guard.known_participants)).is_err() {
+                skipped += 1;
+                continue;
+            }
+            if ev.kind == DELETION_KIND {
+                let _ = apply_deletion_tx(&tx, ev)?;
+                had_deletion = true;
+            }
+            let rk = replacement_key(ev);
+            let grp = retention_group(ev.kind);
+            if insert_event_tx(&tx, ev, raw_json, rk.as_deref(), grp)? {
+                inserted += 1;
+                touched_groups.insert(grp);
+                if is_participant_kind(ev.kind) {
+                    let pk = ev.pubkey.to_ascii_lowercase();
+                    new_participants.push(pk);
+                }
+            } else {
+                skipped += 1;
+            }
+        }
+
+        for grp in touched_groups {
+            trim_group_tx(&tx, grp, self.chat_limit)?;
+        }
+        tx.commit().map_err(|e| format!("sqlite batch commit: {e}"))?;
+
+        for pk in new_participants {
+            guard.known_participants.insert(pk);
+        }
+        if had_deletion {
+            if let Ok(reloaded) = load_participants_set(&guard.conn) {
+                guard.known_participants = reloaded;
+            }
+        }
+        Ok((inserted, skipped))
+    }
+
     fn migrate_legacy_json(
         conn: &Connection,
         json_path: &Path,

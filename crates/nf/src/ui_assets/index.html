@@ -894,6 +894,37 @@
             </div>
           </div>
 
+          <div id="local-relay-card" class="card ow-bar-host" style="margin-bottom:14px;">
+            <div class="card-row" style="align-items:flex-start;gap:14px;flex-wrap:wrap;">
+              <div class="card-main" style="min-width:260px;flex:1;">
+                <div class="card-title-row">
+                  <span class="card-title">Local SQLite-WAL Relay (<span class="mono">nf-relay</span>)</span>
+                  <span id="local-relay-badge" class="tag">STOPPED</span>
+                </div>
+                <div id="local-relay-desc" style="font-size:12px;color:var(--ow-ink-dim);margin-top:4px;line-height:1.45;">
+                  Run an embedded SQLite-WAL relay locally (or on your LAN) so <span class="mono">nf ui</span>, <span class="mono">nf pull</span>, and <span class="mono">HF_ENDPOINT</span> hit local SQLite first in &lt;1 ms — taking load off public relays and working 100% offline.
+                </div>
+                <div id="local-relay-meta" class="mono" style="font-size:11px;color:var(--ow-ink-dim);margin-top:8px;"></div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-end;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <label class="mono" style="font-size:11px;color:var(--ow-ink-dim);display:flex;align-items:center;gap:6px;">
+                    Port
+                    <input id="local-relay-port" class="search-input mono" type="number" min="1" max="65535" value="7284" style="width:82px;padding:5px 8px;height:30px;" />
+                  </label>
+                  <label style="font-size:12px;color:var(--ow-ink-dim);display:flex;align-items:center;gap:6px;cursor:pointer;" title="Bind 0.0.0.0 so other machines on your LAN can point --relay ws://<your-lan-ip>:7284 here">
+                    <input id="local-relay-lan" type="checkbox" style="accent-color:var(--ow-primary);" />
+                    <span>Expose on LAN (<span class="mono">0.0.0.0</span>)</span>
+                  </label>
+                </div>
+                <div class="card-actions">
+                  <button id="btn-local-relay-sync" type="button" class="btn ow-btn-secondary btn-sm" disabled title="Start the Local Relay first to mirror the public catalog">Mirror Public Catalog</button>
+                  <button id="btn-local-relay-toggle" type="button" class="btn ow-btn-primary btn-sm">Start Local Relay</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <form id="relay-add-form" class="search-row">
             <input id="relay-input" class="search-input mono" type="text" placeholder="wss://relay.example.com" autocomplete="off" spellcheck="false" />
             <button id="btn-add-relay" type="submit" class="btn ow-btn-primary">Add Relay</button>
@@ -1707,7 +1738,75 @@
       }
     }
 
+    function isLocalRelayUrl(url) {
+      const lower = String(url || "").trim().toLowerCase();
+      return /^wss?:\/\/(127\.|localhost([:/]|$)|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(lower);
+    }
+
+    function renderLocalRelayCard() {
+      const badge = document.getElementById("local-relay-badge");
+      const meta = document.getElementById("local-relay-meta");
+      const portInput = document.getElementById("local-relay-port");
+      const lanInput = document.getElementById("local-relay-lan");
+      const toggleBtn = document.getElementById("btn-local-relay-toggle");
+      const syncBtn = document.getElementById("btn-local-relay-sync");
+      if (!badge || !meta || !toggleBtn || !syncBtn) return;
+      const lr = (state.status && state.status.localRelay) || null;
+      if (!lr) {
+        badge.className = "tag";
+        badge.textContent = "STOPPED";
+        meta.textContent = "";
+        return;
+      }
+      if (document.activeElement !== portInput && lr.port) {
+        portInput.value = lr.port;
+      }
+      if (document.activeElement !== lanInput && !state.localRelayDirty) {
+        lanInput.checked = Boolean(lr.lan);
+      }
+      const archives = Number(lr.storedArchives || 0);
+      const events = Number(lr.storedEvents || 0);
+      const dbBytes = Number(lr.dbBytes || 0);
+      const parts = [
+        `${archives.toLocaleString()} archives (${events.toLocaleString()} events)`,
+        `SQLite: ${dbBytes > 0 ? fmtBytes(dbBytes) : "0 B"}`,
+        lr.dbPath || ""
+      ].filter(Boolean);
+      if (lr.lastSyncError) {
+        parts.push(`last sync error: ${lr.lastSyncError}`);
+      } else if (lr.lastSyncAt) {
+        const agoSec = Math.max(0, Math.round(Date.now() / 1000 - lr.lastSyncAt));
+        parts.push(`synced ${agoSec < 60 ? `${agoSec}s` : `${Math.round(agoSec / 60)}m`} ago`);
+      }
+      meta.textContent = parts.join(" · ");
+
+      if (lr.running) {
+        badge.className = "health health-immortal";
+        badge.textContent = lr.lan
+          ? `ONLINE (LAN 0.0.0.0:${lr.port})`
+          : `ONLINE · ${lr.url}`;
+        toggleBtn.className = "btn btn-danger btn-sm";
+        toggleBtn.textContent = "Stop Local Relay";
+        portInput.disabled = true;
+        lanInput.disabled = true;
+        syncBtn.disabled = Boolean(lr.syncing);
+        syncBtn.textContent = lr.syncing ? "Mirroring Catalog…" : (archives >= 100 ? "Sync Latest Catalog" : "Mirror Public Catalog");
+        syncBtn.title = "Download gzipped /snapshot.json and commit all verified archives + health into local SQLite";
+      } else {
+        badge.className = "tag";
+        badge.textContent = "STOPPED";
+        toggleBtn.className = "btn ow-btn-primary btn-sm";
+        toggleBtn.textContent = "Start Local Relay";
+        portInput.disabled = false;
+        lanInput.disabled = false;
+        syncBtn.disabled = true;
+        syncBtn.textContent = "Mirror Public Catalog";
+        syncBtn.title = "Start the Local Relay first to mirror the public catalog";
+      }
+    }
+
     function renderRelays() {
+      renderLocalRelayCard();
       const container = document.getElementById("relays-list");
       if (!container) return;
       const s = state.status;
@@ -1724,6 +1823,7 @@
       container.innerHTML = relays.map(url => {
         const probe = state.relayProbes[url];
         const isDefault = defaults.has(url.toLowerCase());
+        const isLocal = isLocalRelayUrl(url);
         let badge = `<span class="tag">untested</span>`;
         if (probe) {
           if (probe.status === "checking") {
@@ -1734,6 +1834,9 @@
             badge = `<span class="health health-endangered">OFFLINE</span>`;
           }
         }
+        const kindTag = isLocal
+          ? `<span class="tag tag-info" style="border-color:rgba(57,255,136,0.4);color:var(--ow-primary);">local sqlite · priority #1</span>`
+          : `<span class="tag${isDefault ? "" : " tag-info"}">${isDefault ? "default" : "custom"}</span>`;
         const disableRm = relays.length <= 1 ? `disabled title="At least one relay is required" style="opacity:0.45;cursor:not-allowed;"` : "";
         return `
           <div class="card">
@@ -1742,7 +1845,7 @@
                 <div class="card-title-row">
                   <span class="card-title mono">${esc(url)}</span>
                   ${badge}
-                  <span class="tag${isDefault ? "" : " tag-info"}">${isDefault ? "default" : "custom"}</span>
+                  ${kindTag}
                 </div>
               </div>
               <div class="card-actions">
@@ -2262,6 +2365,46 @@
 
     document.getElementById("btn-probe-relays").addEventListener("click", () => {
       probeAllRelays();
+    });
+
+    document.getElementById("local-relay-lan").addEventListener("change", () => {
+      state.localRelayDirty = true;
+    });
+
+    document.getElementById("btn-local-relay-toggle").addEventListener("click", async () => {
+      const lr = (state.status && state.status.localRelay) || {};
+      const nextEnabled = !lr.running;
+      const port = Number(document.getElementById("local-relay-port").value) || 7284;
+      const lan = Boolean(document.getElementById("local-relay-lan").checked);
+      const btn = document.getElementById("btn-local-relay-toggle");
+      btn.disabled = true;
+      btn.textContent = nextEnabled ? "Starting…" : "Stopping…";
+      try {
+        await apiPost("/api/local/relay/toggle", { enabled: nextEnabled, port, lan });
+        state.localRelayDirty = false;
+        toast(nextEnabled ? `Local SQLite relay online on port ${port}` : "Stopped local SQLite relay");
+        await Promise.all([loadStatus(), loadCatalog()]);
+        probeAllRelays();
+      } catch (err) {
+        toast(`Local relay error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        renderLocalRelayCard();
+      }
+    });
+
+    document.getElementById("btn-local-relay-sync").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-local-relay-sync");
+      btn.disabled = true;
+      btn.textContent = "Mirroring Catalog…";
+      try {
+        await apiPost("/api/local/relay/sync", {});
+        toast("Mirroring public catalog into local SQLite WAL…");
+        await loadStatus();
+      } catch (err) {
+        toast(`Catalog mirror failed: ${err.message}`);
+        renderLocalRelayCard();
+      }
     });
 
     document.getElementById("scan-results").addEventListener("click", e => {

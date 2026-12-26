@@ -1,6 +1,6 @@
 [package]
 name = "nf"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 description = "nostrface nf CLI — Rust parity of apps/cli (publish/search/info/download/verify/run/seed/seed-hf-cache/cross-seed/pledge/scrape/comment/seed-status/report/torznab/hf-import/import)"
 license = "MIT"
@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 nf-core = { path = "../nf-core" }
+nf-relay = { path = "../nf-relay" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -19,6 +20,6 @@ sha2 = "0.10"
 hex = "0.4"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
 librqbit = { version = "9", default-features = false, features = ["rust-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 
 [dev-dependencies]

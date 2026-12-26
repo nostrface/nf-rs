@@ -36,6 +36,7 @@ pub fn usage() -> String {
         "  report <model>         Report spam, malware, or mislabeled entries",
         "",
         "Operators & Tools:",
+        "  relay                  Run a local SQLite-WAL NostrFace relay",
         "  import <source>        Import catalog entries (openface|pirateface|6529)",
         "  scrape                 Query BitTorrent trackers for swarm health",
         "  hf-import <org/name>   Fetch repo metadata & file hashes from HF",
@@ -144,6 +145,9 @@ Options:
   --port <port>            Listen port (default: 8765, 0 for random)
   --host <addr>            Bind address (default: 127.0.0.1)
   --no-open                Do not open the browser automatically
+  --local-relay            Start embedded SQLite-WAL relay (port 7284)
+  --local-relay-port <p>   Embedded local relay port (default: 7284)
+  --local-relay-lan        Bind local relay on 0.0.0.0 for LAN clients
   --cache-dir <path>       Directory for cached model files
   --no-p2p                 Disable BitTorrent; use web seeds/upstream
   --no-upstream            Disable Hugging Face upstream fallback
@@ -630,6 +634,23 @@ Options:
 Examples:
   nf doctor
   nf doctor --bt-port 51413",
+        ),
+        "relay" => Some(
+            "\
+nf relay — Run a local SQLite-WAL NostrFace relay
+
+Usage:
+  nf relay [options]
+
+Options:
+  --port <port>            Listen port (default: 7284)
+  --host <addr>            Bind address (default: 127.0.0.1; 0.0.0.0 for LAN)
+  --data <path>            SQLite DB path (default: <data-dir>/relay/events.db)
+  --sync                   Mirror public catalog (/snapshot.json) on startup
+
+Examples:
+  nf relay --sync
+  nf relay --host 0.0.0.0 --port 7284 --sync",
         ),
         "wot" => Some(
             "\

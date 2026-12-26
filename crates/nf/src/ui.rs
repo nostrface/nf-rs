@@ -78,6 +78,20 @@ pub struct SeedSample {
     pub upload_bps: u64,
 }
 
+pub const DEFAULT_LOCAL_RELAY_PORT: u16 = 7284;
+
+pub struct EmbeddedLocalRelay {
+    pub runtime: Option<tokio::runtime::Runtime>,
+    pub handle: Option<nf_relay::RelayHandle>,
+    pub port: u16,
+    pub lan: bool,
+    pub db_path: PathBuf,
+    pub syncing: Arc<AtomicBool>,
+    pub last_sync_at: Option<u64>,
+    pub last_sync_events: Option<usize>,
+    pub last_sync_error: Option<String>,
+}
+
 pub struct UiState {
     pub token: String,
     pub endpoint: String,
@@ -96,6 +110,7 @@ pub struct UiState {
     pub last_scan: Mutex<Option<Value>>,
     pub seed_engine: Mutex<Option<Arc<crate::engine::Engine>>>,
     pub published_seeds: Mutex<Vec<crate::engine::SeedHandle>>,
+    pub local_relay: Mutex<EmbeddedLocalRelay>,
 }
 
 impl UiState {
@@ -109,8 +124,12 @@ impl UiState {
         data_dir: Option<PathBuf>,
     ) -> Self {
         let token = generate_session_token();
-        let config_path = default_config_path(None);
+        let config_path = match data_dir {
+            Some(ref custom) => custom.join("seeder.json"),
+            None => default_config_path(None),
+        };
         let dir = data_dir.unwrap_or_else(|| default_data_dir(None));
+        let relay_db_path = dir.join("relay").join("events.db");
         Self {
             token,
             endpoint,
@@ -129,6 +148,17 @@ impl UiState {
             last_scan: Mutex::new(None),
             seed_engine: Mutex::new(None),
             published_seeds: Mutex::new(Vec::new()),
+            local_relay: Mutex::new(EmbeddedLocalRelay {
+                runtime: None,
+                handle: None,
+                port: DEFAULT_LOCAL_RELAY_PORT,
+                lan: false,
+                db_path: relay_db_path,
+                syncing: Arc::new(AtomicBool::new(false)),
+                last_sync_at: None,
+                last_sync_events: None,
+                last_sync_error: None,
+            }),
         }
     }
 
@@ -141,12 +171,74 @@ impl UiState {
         *self.stats_cache.lock().unwrap() = None;
     }
 
+    fn fetch_local_lan_catalog_archives(&self) -> Vec<Value> {
+        for r in self.current_relays() {
+            if !crate::relay::is_local_or_lan_ws_url(&r) {
+                continue;
+            }
+            let Some(http_base) = crate::relay::ws_to_http_base_url(&r) else {
+                continue;
+            };
+            let idx_url = format!("{http_base}/catalog-index.json");
+            if let Ok(StatsFetchResult::Updated { archives, .. }) =
+                fetch_stats_conditional(&idx_url, None)
+            {
+                if !archives.is_empty() {
+                    return archives;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn merge_archive_lists(primary_local: Vec<Value>, fallback_remote: Vec<Value>) -> Vec<Value> {
+        if primary_local.is_empty() {
+            return fallback_remote;
+        }
+        if fallback_remote.is_empty() {
+            return primary_local;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(primary_local.len() + fallback_remote.len());
+        for item in primary_local.into_iter().chain(fallback_remote.into_iter()) {
+            let key = item
+                .get("infoHashHex")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| item.get("modelId").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !key.is_empty() && seen.insert(key) {
+                out.push(item);
+            }
+        }
+        out
+    }
+
     fn load_stats_archives_local_only(&self) -> Vec<Value> {
-        if !self.current_relays().iter().any(|r| r.contains("nostrface.co")) {
+        let relays = self.current_relays();
+        let has_nostrface = relays.iter().any(|r| r.contains("nostrface.co"));
+        let has_local = relays.iter().any(|r| crate::relay::is_local_or_lan_ws_url(r));
+        if !has_nostrface && !has_local {
             return Vec::new();
         }
         if let Some((_, items)) = self.stats_cache.lock().unwrap().as_ref() {
             return items.clone();
+        }
+        if has_local {
+            let local_items = self.fetch_local_lan_catalog_archives();
+            if !has_nostrface || local_items.len() >= 100 {
+                if !local_items.is_empty() {
+                    *self.stats_cache.lock().unwrap() = Some((Instant::now(), local_items.clone()));
+                }
+                return local_items;
+            }
+            let (disk_items, _) = load_stats_disk_cache();
+            let merged = Self::merge_archive_lists(local_items, disk_items);
+            if !merged.is_empty() {
+                *self.stats_cache.lock().unwrap() = Some((Instant::now(), merged.clone()));
+            }
+            return merged;
         }
         let (disk_items, _) = load_stats_disk_cache();
         if !disk_items.is_empty() {
@@ -156,26 +248,46 @@ impl UiState {
     }
 
     fn fetch_stats_archives(&self, force: bool) -> Vec<Value> {
-        if !self.current_relays().iter().any(|r| r.contains("nostrface.co")) {
+        let relays = self.current_relays();
+        let has_nostrface = relays.iter().any(|r| r.contains("nostrface.co"));
+        let has_local = relays.iter().any(|r| crate::relay::is_local_or_lan_ws_url(r));
+        if !has_nostrface && !has_local {
             return Vec::new();
         }
-        let mem_stale = {
-            let guard = self.stats_cache.lock().unwrap();
-            if let Some((ts, items)) = guard.as_ref() {
-                if !force && ts.elapsed() < STATS_CACHE_TTL {
+
+        if !force {
+            if let Some((ts, items)) = self.stats_cache.lock().unwrap().as_ref() {
+                if ts.elapsed() < STATS_CACHE_TTL {
                     return items.clone();
                 }
-                Some(items.clone())
-            } else {
-                None
             }
+        }
+
+        let local_items = if has_local {
+            self.fetch_local_lan_catalog_archives()
+        } else {
+            Vec::new()
         };
+
+        // Air-gapped / LAN-only mode OR mirrored local SQLite catalog: zero clearnet calls!
+        if !has_nostrface || (!force && local_items.len() >= 100) {
+            *self.stats_cache.lock().unwrap() = Some((Instant::now(), local_items.clone()));
+            return local_items;
+        }
+
+        let mem_stale = self
+            .stats_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, items)| items.clone());
 
         let (disk_items, meta) = load_stats_disk_cache();
         let now = now_unix_secs();
         if !force && !disk_items.is_empty() && now.saturating_sub(meta.fetched_at) < STATS_CACHE_TTL.as_secs() {
-            *self.stats_cache.lock().unwrap() = Some((Instant::now(), disk_items.clone()));
-            return disk_items;
+            let merged = Self::merge_archive_lists(local_items, disk_items);
+            *self.stats_cache.lock().unwrap() = Some((Instant::now(), merged.clone()));
+            return merged;
         }
 
         let fallback = mem_stale.unwrap_or(disk_items);
@@ -184,18 +296,20 @@ impl UiState {
             match fetch_stats_conditional(url, etag_hdr) {
                 Ok(StatsFetchResult::NotModified(new_etag)) => {
                     save_stats_meta(new_etag.or(meta.etag), now);
-                    *self.stats_cache.lock().unwrap() = Some((Instant::now(), fallback.clone()));
-                    return fallback;
+                    let merged = Self::merge_archive_lists(local_items, fallback);
+                    *self.stats_cache.lock().unwrap() = Some((Instant::now(), merged.clone()));
+                    return merged;
                 }
                 Ok(StatsFetchResult::Updated { raw_body, archives, etag }) if !archives.is_empty() => {
                     save_stats_disk_cache(&raw_body, etag, now);
-                    *self.stats_cache.lock().unwrap() = Some((Instant::now(), archives.clone()));
-                    return archives;
+                    let merged = Self::merge_archive_lists(local_items, archives);
+                    *self.stats_cache.lock().unwrap() = Some((Instant::now(), merged.clone()));
+                    return merged;
                 }
                 _ => continue,
             }
         }
-        fallback
+        Self::merge_archive_lists(local_items, fallback)
     }
 
     fn merged_catalog_items(
@@ -502,6 +616,173 @@ impl UiState {
             obj.insert("crossSeedActive".into(), json!(active));
         }
         self.save_persisted_ui_state(&doc);
+    }
+
+    pub fn set_local_relay_persisted(&self, enabled: bool, port: u16, lan: bool) {
+        let mut doc = self.load_persisted_ui_state();
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                "localRelay".into(),
+                json!({
+                    "enabled": enabled,
+                    "port": port,
+                    "lan": lan,
+                }),
+            );
+        }
+        self.save_persisted_ui_state(&doc);
+    }
+
+    pub fn save_relays_to_seeder_config(&self, relays: &[String]) {
+        let mut cfg = self.load_pledge_config();
+        cfg.relays = relays.to_vec();
+        if let Some(parent) = self.config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&config_json(&cfg)) {
+            let _ = std::fs::write(&self.config_path, text);
+        }
+    }
+
+    pub fn local_relay_status_json(&self) -> Value {
+        let guard = self.local_relay.lock().unwrap();
+        let running = guard.handle.is_some();
+        let port = guard
+            .handle
+            .as_ref()
+            .map(|h| h.port)
+            .unwrap_or(guard.port);
+        let url = format!("ws://127.0.0.1:{port}");
+        let bind_host = if guard.lan { "0.0.0.0" } else { "127.0.0.1" };
+        let (stored_events, stored_archives) = if let Some(ref h) = guard.handle {
+            h.counts()
+        } else if guard.db_path.exists() {
+            nf_relay::store::RelayStore::open(Some(&guard.db_path), None)
+                .map(|s| s.counts())
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let db_bytes = std::fs::metadata(&guard.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        json!({
+            "running": running,
+            "url": url,
+            "bindHost": bind_host,
+            "port": port,
+            "lan": guard.lan,
+            "dbPath": guard.db_path.to_string_lossy(),
+            "dbBytes": db_bytes,
+            "storedEvents": stored_events,
+            "storedArchives": stored_archives,
+            "syncing": guard.syncing.load(Ordering::Relaxed),
+            "lastSyncAt": guard.last_sync_at,
+            "lastSyncEvents": guard.last_sync_events,
+            "lastSyncError": guard.last_sync_error,
+        })
+    }
+
+    pub fn start_local_relay(&self, requested_port: u16, lan: bool) -> Result<Value, String> {
+        self.start_local_relay_inner(
+            if requested_port == 0 {
+                DEFAULT_LOCAL_RELAY_PORT
+            } else {
+                requested_port
+            },
+            lan,
+        )
+    }
+
+    fn start_local_relay_inner(&self, port: u16, lan: bool) -> Result<Value, String> {
+        let bind_host = if lan { "0.0.0.0" } else { "127.0.0.1" };
+        let bound_port = {
+            let mut guard = self.local_relay.lock().unwrap();
+            if let Some(ref existing) = guard.handle {
+                if existing.port == port && guard.lan == lan {
+                    existing.port
+                } else {
+                    if let (Some(h), Some(ref rt)) = (guard.handle.take(), guard.runtime.as_ref()) {
+                        rt.block_on(h.close());
+                    }
+                    0
+                }
+            } else {
+                0
+            }
+        };
+
+        let actual_port = if bound_port != 0 {
+            bound_port
+        } else {
+            let mut guard = self.local_relay.lock().unwrap();
+            if guard.runtime.is_none() {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .thread_name("nf-ui-local-relay")
+                    .build()
+                    .map_err(|e| format!("tokio runtime init: {e}"))?;
+                guard.runtime = Some(rt);
+            }
+            let db_path = guard.db_path.clone();
+            let rt = guard.runtime.as_ref().unwrap();
+            let handle = rt.block_on(nf_relay::start_relay(nf_relay::RelayConfig {
+                host: bind_host.to_string(),
+                port,
+                data_path: Some(db_path),
+                ..Default::default()
+            }))?;
+            let bp = handle.port;
+            guard.port = bp;
+            guard.lan = lan;
+            guard.handle = Some(handle);
+            bp
+        };
+
+        let local_ws = format!("ws://127.0.0.1:{actual_port}");
+        let mut next_relays = vec![local_ws.clone()];
+        for r in self.current_relays() {
+            if !r.eq_ignore_ascii_case(&local_ws) {
+                next_relays.push(r);
+            }
+        }
+        self.set_relays(next_relays.clone());
+        self.save_relays_to_seeder_config(&next_relays);
+        self.set_local_relay_persisted(true, actual_port, lan);
+        Ok(self.local_relay_status_json())
+    }
+
+    pub fn stop_local_relay(&self) -> Value {
+        let (stopped_port, saved_lan) = {
+            let mut guard = self.local_relay.lock().unwrap();
+            let p = guard
+                .handle
+                .as_ref()
+                .map(|h| h.port)
+                .unwrap_or(guard.port);
+            let lan = guard.lan;
+            if let (Some(h), Some(ref rt)) = (guard.handle.take(), guard.runtime.as_ref()) {
+                rt.block_on(h.close());
+            }
+            (p, lan)
+        };
+        let local_ws = format!("ws://127.0.0.1:{stopped_port}");
+        let mut next_relays: Vec<String> = self
+            .current_relays()
+            .into_iter()
+            .filter(|r| !r.eq_ignore_ascii_case(&local_ws))
+            .collect();
+        if next_relays.is_empty() {
+            next_relays = crate::util::DEFAULT_CLI_RELAYS
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        }
+        self.set_relays(next_relays.clone());
+        self.save_relays_to_seeder_config(&next_relays);
+        self.set_local_relay_persisted(false, stopped_port, saved_lan);
+        self.local_relay_status_json()
     }
 
     pub fn upsert_published_persisted(
@@ -1057,6 +1338,7 @@ pub fn try_handle_ui_request(
                 "endpoint": ui.endpoint,
                 "relays": ui.current_relays(),
                 "defaultRelays": crate::util::DEFAULT_CLI_RELAYS,
+                "localRelay": ui.local_relay_status_json(),
                 "nkey": ui.nkey_status_json(),
                 "indexedEvents": catalog_items.len(),
                 "configPath": ui.config_path.to_string_lossy(),
@@ -1786,6 +2068,72 @@ pub fn try_handle_ui_request(
             )?;
             Ok(true)
         }
+        ("POST", "/api/local/relay/toggle") => {
+            let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let enabled = req
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let port = req
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .filter(|&p| (1..=65535).contains(&p))
+                .map(|p| p as u16)
+                .unwrap_or(DEFAULT_LOCAL_RELAY_PORT);
+            let lan = req.get("lan").and_then(|v| v.as_bool()).unwrap_or(false);
+            if enabled {
+                match ui.start_local_relay(port, lan) {
+                    Ok(status) => {
+                        write_json(
+                            stream,
+                            200,
+                            &json!({
+                                "ok": true,
+                                "localRelay": status,
+                                "relays": ui.current_relays(),
+                            }),
+                            false,
+                        )?;
+                    }
+                    Err(e) => {
+                        write_json(stream, 500, &json!({"ok": false, "error": e}), false)?;
+                    }
+                }
+            } else {
+                let status = ui.stop_local_relay();
+                write_json(
+                    stream,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "localRelay": status,
+                        "relays": ui.current_relays(),
+                    }),
+                    false,
+                )?;
+            }
+            Ok(true)
+        }
+        ("POST", "/api/local/relay/sync") => {
+            match start_local_relay_catalog_sync(ui) {
+                Ok(job_id) => {
+                    write_json(
+                        stream,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "jobId": job_id,
+                            "localRelay": ui.local_relay_status_json(),
+                        }),
+                        false,
+                    )?;
+                }
+                Err(e) => {
+                    write_json(stream, 400, &json!({"ok": false, "error": e}), false)?;
+                }
+            }
+            Ok(true)
+        }
         ("POST", "/api/local/nkey/generate") => {
             let secret = match nf_core::event::generate_secret_key() {
                 Ok(s) => s,
@@ -2492,8 +2840,158 @@ pub fn start_cross_seed_bg(ui: &Arc<UiState>) -> u64 {
     job_id
 }
 
+pub fn start_local_relay_catalog_sync(ui: &Arc<UiState>) -> Result<u64, String> {
+    let (ingester, syncing_flag) = {
+        let mut guard = ui.local_relay.lock().unwrap();
+        let Some(ing) = guard.handle.as_ref().map(|h| h.ingester()) else {
+            return Err("Start the Local Relay first before mirroring the public catalog.".into());
+        };
+        if guard.syncing.swap(true, Ordering::AcqRel) {
+            return Err("Catalog mirror sync is already in progress.".into());
+        }
+        guard.last_sync_error = None;
+        (ing, Arc::clone(&guard.syncing))
+    };
+
+    let job_id = ui.push_job(
+        "relay-sync",
+        "Local SQLite Relay Mirror",
+        None,
+        "Downloading gzipped /snapshot.json from NostrFace relays…",
+    );
+    ui.update_job(
+        job_id,
+        "downloading",
+        "Downloading gzipped /snapshot.json from NostrFace relays…".into(),
+    );
+
+    let mut snap_urls: Vec<String> = Vec::new();
+    for r in ui.current_relays() {
+        if crate::relay::is_local_or_lan_ws_url(&r) {
+            continue;
+        }
+        if let Some(http_base) = crate::relay::ws_to_http_base_url(&r) {
+            snap_urls.push(format!("{http_base}/snapshot.json"));
+        }
+    }
+    for def in crate::util::DEFAULT_CLI_RELAYS {
+        if let Some(http_base) = crate::relay::ws_to_http_base_url(def) {
+            let u = format!("{http_base}/snapshot.json");
+            if !snap_urls.iter().any(|x| x.eq_ignore_ascii_case(&u)) {
+                snap_urls.push(u);
+            }
+        }
+    }
+
+    let ui_bg = Arc::clone(ui);
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(usize, usize, String), String> {
+            let config = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(60)))
+                .http_status_as_error(false)
+                .build();
+            let agent = ureq::Agent::new_with_config(config);
+
+            let mut last_err = "No remote relay snapshot reachable".to_string();
+            let mut snap_val: Option<(Value, String)> = None;
+            for url in &snap_urls {
+                match agent
+                    .get(url)
+                    .header("User-Agent", "nostrface-nf/0.8")
+                    .header("Accept", "application/json")
+                    .call()
+                {
+                    Ok(mut resp) if (200..300).contains(&resp.status().as_u16()) => {
+                        match resp
+                            .body_mut()
+                            .with_config()
+                            .limit(192 * 1024 * 1024)
+                            .read_to_string()
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+                        {
+                            Ok(v) => {
+                                snap_val = Some((v, url.clone()));
+                                break;
+                            }
+                            Err(e) => last_err = format!("{url}: {e}"),
+                        }
+                    }
+                    Ok(resp) => last_err = format!("HTTP {} from {url}", resp.status().as_u16()),
+                    Err(e) => last_err = format!("{url}: {e}"),
+                }
+            }
+            let (doc, source_url) = snap_val.ok_or(last_err)?;
+
+            let mut events: Vec<nf_core::Event> = Vec::new();
+            for key in ["models", "health"] {
+                if let Some(arr) = doc.get(key).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Ok(ev) = serde_json::from_value::<nf_core::Event>(item.clone()) {
+                            events.push(ev);
+                        }
+                    }
+                }
+            }
+            ui_bg.update_job(
+                job_id,
+                "running",
+                format!(
+                    "Verifying Schnorr signatures & committing {} events to SQLite WAL…",
+                    events.len()
+                ),
+            );
+            let (inserted, _skipped) = ingester.ingest_batch(&events)?;
+            let (total_ev, total_arch) = ingester.counts();
+            let _ = source_url;
+            Ok((inserted, total_arch.max(total_ev), format!("{total_arch} archives · {total_ev} total events")))
+        })();
+
+        syncing_flag.store(false, Ordering::Release);
+        match res {
+            Ok((inserted, _total, summary)) => {
+                {
+                    let mut guard = ui_bg.local_relay.lock().unwrap();
+                    guard.last_sync_at = Some(now_unix_secs());
+                    guard.last_sync_events = Some(inserted);
+                    guard.last_sync_error = None;
+                }
+                *ui_bg.stats_cache.lock().unwrap() = None;
+                ui_bg.update_job(
+                    job_id,
+                    "completed",
+                    format!("Mirrored +{inserted} new events into local SQLite ({summary})"),
+                );
+            }
+            Err(e) => {
+                {
+                    let mut guard = ui_bg.local_relay.lock().unwrap();
+                    guard.last_sync_error = Some(e.clone());
+                }
+                ui_bg.update_job(job_id, "error", format!("Catalog mirror failed: {e}"));
+            }
+        }
+    });
+
+    Ok(job_id)
+}
+
 pub fn resume_persisted_services(ui: &Arc<UiState>) {
     let doc = ui.load_persisted_ui_state();
+    if let Some(lr) = doc.get("localRelay").and_then(|v| v.as_object()) {
+        if lr.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let port = lr
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .filter(|&p| (1..=65535).contains(&p))
+                .map(|p| p as u16)
+                .unwrap_or(DEFAULT_LOCAL_RELAY_PORT);
+            let lan = lr.get("lan").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Err(e) = ui.start_local_relay(port, lan) {
+                eprintln!("[nf ui] warning starting persisted local relay on port {port}: {e}");
+            }
+        }
+    }
     if doc
         .get("crossSeedActive")
         .and_then(|v| v.as_bool())
@@ -2622,5 +3120,73 @@ mod tests {
                 "wss://custom.example.org".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn embedded_local_relay_starts_ingests_and_short_circuits_public_relays() {
+        use crate::relay::RelayTransport;
+        let tmp = std::env::temp_dir().join(format!("nf-ui-local-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let ui = UiState::new(
+            loopback_endpoint(18765),
+            vec!["ws://127.0.0.1:1".to_string()], // dead remote stand-in if not short-circuited!
+            Some(tmp.clone()),
+        );
+        // Bind ephemeral port 0
+        let status = ui.start_local_relay_inner(0, false).unwrap();
+        assert_eq!(status["running"], true);
+        let local_ws = status["url"].as_str().unwrap().to_string();
+        assert!(local_ws.starts_with("ws://127.0.0.1:"));
+        assert_eq!(ui.current_relays()[0], local_ws);
+
+        // Build & batch-ingest a signed kind:2003 event into the embedded SQLite relay
+        let sk = nf_core::event::generate_secret_key().unwrap();
+        let btih = "11223344556677889900aabbccddeeff00112233";
+        let ev = nf_core::event::finalize_event(
+            &nf_core::event::EventTemplate {
+                kind: 2003,
+                created_at: now_unix_secs() as i64,
+                tags: vec![
+                    vec!["d".into(), "acme/local-pack-7b".into()],
+                    vec!["title".into(), "Local Pack 7B".into()],
+                    vec!["x".into(), btih.into()],
+                    vec![
+                        "file".into(),
+                        "model.safetensors".into(),
+                        "4096".into(),
+                        "a".repeat(64),
+                    ],
+                ],
+                content: "offline sovereign model".into(),
+            },
+            &sk,
+        );
+        {
+            let guard = ui.local_relay.lock().unwrap();
+            let (ins, _) = guard.handle.as_ref().unwrap().ingest_batch(&[ev.clone()]).unwrap();
+            assert_eq!(ins, 1);
+        }
+
+        let st2 = ui.local_relay_status_json();
+        assert_eq!(st2["storedArchives"], 1);
+
+        // Targeted lookup with [local_ws, unreachable wss://] MUST short-circuit on local SQLite!
+        let relays = vec![local_ws.clone(), "wss://unreachable.nostrface.invalid".to_string()];
+        let hits = crate::relay::PoolTransport
+            .query(
+                &relays,
+                1500,
+                &json!({"kinds": [2003], "#d": ["acme/local-pack-7b"]}),
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, ev.id);
+
+        let stopped = ui.stop_local_relay();
+        assert_eq!(stopped["running"], false);
+        assert!(!ui.current_relays().contains(&local_ws));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

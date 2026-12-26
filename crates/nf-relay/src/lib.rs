@@ -31,15 +31,56 @@ pub struct RelayConfig {
     pub chat_limit: Option<usize>,
 }
 
+#[derive(Clone)]
+pub struct RelayIngester {
+    state: Arc<AppState>,
+}
+
+impl RelayIngester {
+    pub fn counts(&self) -> (usize, usize) {
+        self.state.store.counts()
+    }
+
+    pub fn ingest_batch(&self, events: &[nf_core::Event]) -> Result<(usize, usize), String> {
+        let (inserted, skipped) = self.state.store.ingest_batch(events)?;
+        if inserted > 0 {
+            self.state.views.mark_dirty();
+        }
+        Ok((inserted, skipped))
+    }
+}
+
 pub struct RelayHandle {
     pub port: u16,
     pub url: String,
     pub db_path: Option<PathBuf>,
+    state: Arc<AppState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RelayHandle {
+    pub fn ingester(&self) -> RelayIngester {
+        RelayIngester {
+            state: self.state.clone(),
+        }
+    }
+
+    /// Return `(total_events, kind_2003_archives)` stored in this relay's SQLite DB.
+    pub fn counts(&self) -> (usize, usize) {
+        self.state.store.counts()
+    }
+
+    /// Bulk-verify and ingest a batch of events in a single SQLite transaction,
+    /// marking SWR HTTP views dirty when any accepted event affects catalog/stats.
+    pub fn ingest_batch(&self, events: &[nf_core::Event]) -> Result<(usize, usize), String> {
+        let (inserted, skipped) = self.state.store.ingest_batch(events)?;
+        if inserted > 0 {
+            self.state.views.mark_dirty();
+        }
+        Ok((inserted, skipped))
+    }
+
     pub async fn close(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -150,6 +191,7 @@ pub async fn start_relay(cfg: RelayConfig) -> Result<RelayHandle, String> {
         .map_err(|e| format!("local_addr: {e}"))?;
     let bound_port = local_addr.port();
 
+    let state_for_handle = state.clone();
     let app = build_router(state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
@@ -173,6 +215,7 @@ pub async fn start_relay(cfg: RelayConfig) -> Result<RelayHandle, String> {
         port: bound_port,
         url: format!("ws://{url_host}:{bound_port}"),
         db_path,
+        state: state_for_handle,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
