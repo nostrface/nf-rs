@@ -31,5 +31,5 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Build release binary
-        run: cargo build --release -p nf
+      - name: Build release binaries
+        run: cargo build --release -p nf -p nf-relay

@@ -132,13 +132,22 @@ fn count(event: &Event, name: &str) -> Option<i64> {
 /// Parse a signed kind-2005 tracker-scrape report; None for anything else
 /// (plain seeding statuses, bad signatures, missing/invalid counts).
 pub fn parse_swarm_health_event(event: &Event) -> Option<ParsedSwarmHealth> {
+    parse_swarm_health_event_with_opts(event, true)
+}
+
+/// Parse a kind-2005 tracker-scrape report, optionally skipping BIP-340
+/// signature re-verification for events already verified on relay ingest.
+pub fn parse_swarm_health_event_with_opts(
+    event: &Event,
+    verify_signature: bool,
+) -> Option<ParsedSwarmHealth> {
     if event.kind != SWARM_HEALTH_KIND {
         return None;
     }
     if !event.tags.iter().any(|t| t.first().map(|s| s.as_str()) == Some("source") && t.get(1).map(|s| s == TRACKER_SCRAPE_SOURCE).unwrap_or(false)) {
         return None;
     }
-    if !verify_event(event) {
+    if verify_signature && !verify_event(event) {
         return None;
     }
     let x = event

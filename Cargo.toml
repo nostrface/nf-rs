@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nf-core", "crates/nf"]
+members = ["crates/nf-core", "crates/nf", "crates/nf-relay"]
 
 [workspace.package]
 version = "0.1.0"

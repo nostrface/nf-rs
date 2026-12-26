@@ -410,6 +410,15 @@ fn is_valid_revision(rev: &str) -> bool {
 /// Returns None for wrong kind, bad signature, future timestamp, invalid infohash,
 /// invalid revision/file size, or missing required tags.
 pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
+    parse_model_event_with_opts(event, true)
+}
+
+/// Extract structured NIP-35 fields, optionally skipping BIP-340 signature
+/// re-verification when reading events already verified on relay ingest.
+pub fn parse_model_event_with_opts(
+    event: &Event,
+    verify_signature: bool,
+) -> Option<ParsedModelEvent> {
     if event.kind != MODEL_EVENT_KIND {
         return None;
     }
@@ -420,7 +429,7 @@ pub fn parse_model_event(event: &Event) -> Option<ParsedModelEvent> {
     if event.created_at > now_sec.saturating_add(MAX_FUTURE_SKEW_SEC) {
         return None;
     }
-    if !verify_event(event) {
+    if verify_signature && !verify_event(event) {
         return None;
     }
 

@@ -23,22 +23,27 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
             bin: nf
+            relay_bin: nf-relay
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             bin: nf
+            relay_bin: nf-relay
           - os: macos-15-intel
             target: aarch64-apple-darwin
             archive: tar.gz
             bin: nf
+            relay_bin: nf-relay
           - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
             bin: nf
+            relay_bin: nf-relay
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
             bin: nf.exe
+            relay_bin: nf-relay.exe
 
     steps:
       - name: Checkout
@@ -52,8 +57,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release -p nf --target ${{ matrix.target }}
+      - name: Build release binaries
+        run: cargo build --release -p nf -p nf-relay --target ${{ matrix.target }}
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
@@ -64,8 +69,9 @@ jobs:
           NAME="nf-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${NAME}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${NAME}/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.relay_bin }}" "dist/${NAME}/"
           cp LICENSE README.md "dist/${NAME}/"
-          tar -czf "dist/${NAME}.tar.gz" -C "dist/${NAME}" "${{ matrix.bin }}" LICENSE README.md
+          tar -czf "dist/${NAME}.tar.gz" -C "dist/${NAME}" "${{ matrix.bin }}" "${{ matrix.relay_bin }}" LICENSE README.md
           rm -rf "dist/${NAME}"
 
       - name: Package archive (Windows)
@@ -77,6 +83,7 @@ jobs:
           $name = "nf-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$name/"
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.relay_bin }}" "dist/$name/"
           Copy-Item "LICENSE", "README.md" "dist/$name/"
           Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip" -Force
           Remove-Item -Recurse -Force "dist/$name"

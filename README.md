@@ -1,15 +1,17 @@
-# nf-rs — Rust CLI for NostrFace
+# nf-rs — Rust CLI & Relay for NostrFace
 
-Single-binary Rust implementation of the [NostrFace](https://nostrface.co) CLI (`nf`) — uncensorable open-weight AI model & dataset discovery, native BitTorrent P2P seeding/fetching (`librqbit` 9.x), streaming SHA-256 verification, BEP-47/52 hybrid torrent packing (libtorrent, OpenFace, and PirateFace `PACKING_SPEC.md` v1), Torznab indexing, and Nostr `kind:2003` / `kind:2005` relay tooling.
+Single-binary Rust implementations of the [NostrFace](https://nostrface.co) CLI (`nf`) and high-efficiency SQLite-WAL relay (`nf-relay`) — uncensorable open-weight AI model & dataset discovery, native BitTorrent P2P seeding/fetching (`librqbit` 9.x), streaming SHA-256 verification, BEP-47/52 hybrid torrent packing (libtorrent, OpenFace, and PirateFace `PACKING_SPEC.md` v1), Torznab indexing, and Nostr `kind:2003` / `kind:2005` relay infrastructure.
 
 ## Build & Test
 
 ```bash
-cargo build --release -p nf
+cargo build --release -p nf -p nf-relay
 cargo test --workspace
 ```
 
 ## Features
+
+- **SQLite-WAL NostrFace Relay (`crates/nf-relay`):** Drop-in low-RAM (`~60–100 MB` RSS vs `400–650 MB` Node V8) replacement for `server/relay` powered by `axum` + bundled SQLite WAL (`events` + indexed `event_tags`). Automatic first-boot streaming migration from legacy `events.json` (+ `.wal`), pre-gzipped HTTP views (`/catalog-index.json` v2, `/stats.json`, `/snapshot.json`, `/patches.json`, `/oap-lineage.json`, `/hf-metrics.json`, `/model/:hash.json`), NIP-01/09/11/25/28/35/56/59 validation, and per-IP connection/message rate limiting.
 
 - **Native Rust BitTorrent P2P Engine (`crates/nf/src/rqbit_engine.rs`):** Powered by `librqbit` 9.x (TCP, uTP, BEP-5 DHT, BEP-9 magnet metadata, tracker announces, upload/download rate caps) with built-in virtual BEP-47 `.pad/*` support for BEP-52 hybrid torrents (zero `.pad/` files written to disk).
 - **Audited Constant-Time Crypto (`crates/nf-core/src/event.rs`):** BIP-340 Schnorr signing & verification via RustCrypto `k256` (`sign_raw`/`verify_raw` over raw 32-byte NIP-01 event IDs with OS entropy).

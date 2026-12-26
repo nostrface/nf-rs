@@ -1,0 +1,173 @@
+//! `nf-relay` library interface (`start_relay`, `RelayConfig`, `RelayHandle`).
+
+pub mod policy;
+pub mod server;
+pub mod sidecars;
+pub mod store;
+pub mod views;
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, oneshot};
+
+use crate::policy::is_hex_len;
+use crate::server::{build_router, AppState, BroadcastEvent};
+use crate::sidecars::{HfMetricsReader, LineageReader};
+use crate::store::RelayStore;
+use crate::views::ViewsCache;
+
+#[derive(Debug, Clone, Default)]
+pub struct RelayConfig {
+    pub host: String,
+    pub port: u16,
+    pub data_path: Option<PathBuf>,
+    pub lineage_path: Option<PathBuf>,
+    pub hf_metrics_path: Option<PathBuf>,
+    pub trusted_scrapers: HashSet<String>,
+    pub chat_limit: Option<usize>,
+}
+
+pub struct RelayHandle {
+    pub port: u16,
+    pub url: String,
+    pub db_path: Option<PathBuf>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RelayHandle {
+    pub async fn close(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.await;
+        }
+    }
+}
+
+pub fn parse_trusted_scrapers_env() -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(raw) = std::env::var("NF_TRUSTED_SCRAPERS") {
+        for part in raw.split(',') {
+            let pk = part.trim().to_ascii_lowercase();
+            if is_hex_len(&pk, 64) {
+                set.insert(pk);
+            }
+        }
+    }
+    set
+}
+
+pub async fn start_relay(cfg: RelayConfig) -> Result<RelayHandle, String> {
+    let host = if cfg.host.trim().is_empty() {
+        "0.0.0.0".to_string()
+    } else {
+        cfg.host.clone()
+    };
+
+    let data_dir = cfg
+        .data_path
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+    let resolved_lineage = cfg
+        .lineage_path
+        .clone()
+        .or_else(|| {
+            std::env::var("NF_OAP_LINEAGE_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| data_dir.as_ref().map(|d| d.join("oap-bitcoin").join("lineage-state.json")));
+
+    let resolved_hf = cfg
+        .hf_metrics_path
+        .clone()
+        .or_else(|| {
+            std::env::var("NF_HF_METRICS_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| data_dir.as_ref().map(|d| d.join("hf-metrics.json")));
+
+    let mut trusted = parse_trusted_scrapers_env();
+    for pk in &cfg.trusted_scrapers {
+        let lower = pk.trim().to_ascii_lowercase();
+        if is_hex_len(&lower, 64) {
+            trusted.insert(lower);
+        }
+    }
+
+    let data_path_clone = cfg.data_path.clone();
+    let chat_limit = cfg.chat_limit;
+    let store = tokio::task::spawn_blocking(move || {
+        RelayStore::open(data_path_clone.as_deref(), chat_limit)
+    })
+    .await
+    .map_err(|e| format!("store init task failed: {e}"))??;
+
+    let db_path = store.db_path().map(|p| p.to_path_buf());
+    let (broadcast_tx, _) = broadcast::channel::<BroadcastEvent>(2048);
+
+    let state = Arc::new(AppState {
+        store,
+        views: ViewsCache::new(trusted.clone()),
+        lineage: LineageReader::new(resolved_lineage),
+        hf_metrics: HfMetricsReader::new(resolved_hf),
+        trusted_scrapers: trusted,
+        broadcast_tx,
+        conns_by_ip: Mutex::new(HashMap::new()),
+    });
+
+    // Pre-warm HTTP views once at boot so the very first `/catalog-index.json` request responds in <1ms
+    {
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = st.views.get(&st.store, &st.hf_metrics);
+        })
+        .await;
+    }
+
+    let bind_str = format!("{host}:{}", cfg.port);
+    let listener = TcpListener::bind(&bind_str)
+        .await
+        .map_err(|e| format!("bind {bind_str}: {e}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?;
+    let bound_port = local_addr.port();
+
+    let app = build_router(state);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let join_handle = tokio::spawn(async move {
+        let svc = app.into_make_service_with_connect_info::<SocketAddr>();
+        let server = axum::serve(listener, svc).with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        });
+        if let Err(e) = server.await {
+            eprintln!("[nf-relay] server error: {e}");
+        }
+    });
+
+    let url_host = if host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        host.as_str()
+    };
+
+    Ok(RelayHandle {
+        port: bound_port,
+        url: format!("ws://{url_host}:{bound_port}"),
+        db_path,
+        shutdown_tx: Some(shutdown_tx),
+        join_handle: Some(join_handle),
+    })
+}
