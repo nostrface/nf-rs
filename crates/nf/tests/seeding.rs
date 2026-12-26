@@ -264,7 +264,11 @@ fn incomplete_session_error_shape_with_infohash() {
         err.contains("piece(s) missing or corrupt in") && err.contains("refusing to seed partial data"),
         "error message parity: {err}"
     );
-    assert!(err.contains(dir.to_str().unwrap()), "error carries <dir>: {err}");
+    let expected_dir = nf::util::clean_canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    assert!(
+        err.contains(expected_dir.to_string_lossy().as_ref()),
+        "error carries <dir>: {err}"
+    );
     // infoHash key present and is a valid 40-char hex string (the actual torrent infohash)
     let ih = v["infoHash"].as_str().expect("infoHash string");
     assert_eq!(ih.len(), 40, "infoHash is 40 hex chars: {ih}");
