@@ -82,10 +82,26 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn free_port() -> u16 {
+    use std::net::{Ipv6Addr, SocketAddrV6, UdpSocket};
+    for _ in 0..32 {
+        let port = if let Ok(v6) = TcpListener::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)) {
+            let p = v6.local_addr().expect("addr").port();
+            drop(v6);
+            p
+        } else {
+            let l = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).expect("bind");
+            let p = l.local_addr().expect("addr").port();
+            drop(l);
+            p
+        };
+        let v4_tcp = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).is_ok();
+        let v4_udp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).is_ok();
+        if v4_tcp && v4_udp {
+            return port;
+        }
+    }
     let l = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind");
-    let port = l.local_addr().expect("addr").port();
-    drop(l);
-    port
+    l.local_addr().expect("addr").port()
 }
 
 fn temp_store(name: &str) -> PathBuf {
@@ -222,7 +238,7 @@ fn seed_matches_torrent_file_and_seeds_local_peer() {
             "--bt-port",
             &port.to_string(),
             "--seed-time",
-            "300ms",
+            "1000ms",
             "--relay",
             "ws://127.0.0.1:9",
         ],

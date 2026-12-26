@@ -168,9 +168,14 @@ fn build_session_opts(opts: &RqbitEngineOptions, listen_port: Option<u16>) -> Se
     };
 
     let dht = if opts.dht {
+        // Leave `port: None` (matching `DhtSessionConfig::default()`): `ListenerMode::TcpAndUtp`
+        // already binds UDP `listen_port` for uTP, and `Session` still announces `listen_port`
+        // (`self.announce_port`) to DHT peers. Passing `port: listen_port` tries to bind a
+        // second UDP socket on the same port, which always fails with `WSAEADDRINUSE` (10048)
+        // on Windows and steals uTP/DHT packets on Unix.
         Some(DhtSessionConfig {
             bootstrap_addrs: None,
-            port: listen_port,
+            port: None,
             persistence: None,
         })
     } else {

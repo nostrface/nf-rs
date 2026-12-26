@@ -606,3 +606,97 @@ fn streaming_multi_chunk_file_matches_in_memory_and_single_pass_variants() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn matches_pirateface_frozen_v11_pad_numbering_vectors() {
+    fn pf_digest_bytes(file_path: &str, size: usize) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        if size == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(size + 32);
+        let mut n = 0usize;
+        while out.len() < size {
+            let mut h = Sha256::new();
+            h.update(format!("{file_path}\n{n}").as_bytes());
+            out.extend_from_slice(&h.finalize());
+            n += 1;
+        }
+        out.truncate(size);
+        out
+    }
+
+    let empty_files = create_hybrid_torrent(&HybridTorrentOptions {
+        name: "acme--model@0123456789ab".into(),
+        piece_length: 262144,
+        force_multi_file: true,
+        pad_style: nf_core::hybrid::PadStyle::Indexed,
+        pad_last_file: true,
+        creation_date: CreationDate::Omit,
+        files: [
+            ("a-empty.txt", 0usize),
+            ("b.bin", 5000),
+            ("c-empty.txt", 0),
+            ("sub/__init__.py", 0),
+            ("z.bin", 262144),
+            ("zz-empty", 0),
+        ]
+        .into_iter()
+        .map(|(p, sz)| HybridFileSource {
+            path: p.into(),
+            source: FileSource::Bytes(pf_digest_bytes(p, sz)),
+            length: Some(sz),
+        })
+        .collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        empty_files.info_hash_v1,
+        "98f4cde1325b59a51818c03c6aecbebd159b9414"
+    );
+    assert_eq!(
+        empty_files.info_hash_v2,
+        "ae8df2975c4737d6ab8d467fb75f489fac8a696107d0131ae89f1381b149715f"
+    );
+
+    let sizes_and_padding = create_hybrid_torrent(&HybridTorrentOptions {
+        name: "acme--model@0123456789ab".into(),
+        piece_length: 262144,
+        force_multi_file: true,
+        pad_style: nf_core::hybrid::PadStyle::Indexed,
+        pad_last_file: true,
+        creation_date: CreationDate::Omit,
+        files: [
+            ("01.bin", 16383usize),
+            ("02.bin", 16384),
+            ("03.bin", 16385),
+            ("04.bin", 32768),
+            ("05.bin", 49153),
+            ("06.bin", 262143),
+            ("07.bin", 262144),
+            ("08.bin", 262145),
+            ("09.bin", 524288),
+            ("10.bin", 540672),
+            ("11.bin", 16384),
+            ("12.bin", 1),
+        ]
+        .into_iter()
+        .map(|(p, sz)| HybridFileSource {
+            path: p.into(),
+            source: FileSource::Bytes(pf_digest_bytes(p, sz)),
+            length: Some(sz),
+        })
+        .collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        sizes_and_padding.info_hash_v1,
+        "eb923a4dca86eb9619de1595dcc9cbb39bd6da33"
+    );
+    assert_eq!(
+        sizes_and_padding.info_hash_v2,
+        "19f9f961c061f007be8c913dc64ca3fec30e3cd334b42344b6e411cab104e662"
+    );
+}
