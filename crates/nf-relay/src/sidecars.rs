@@ -268,6 +268,10 @@ impl HfMetricsReader {
         }
     }
 
+    pub fn peek_mtime_ns(&self) -> Option<u128> {
+        self.path.as_deref().and_then(file_mtime_ns)
+    }
+
     pub fn read(&self) -> HfMetricsSnapshot {
         let Some(ref p) = self.path else {
             return HfMetricsSnapshot::default();

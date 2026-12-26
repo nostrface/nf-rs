@@ -136,7 +136,7 @@ pub async fn start_relay(cfg: RelayConfig) -> Result<RelayHandle, String> {
     {
         let st = state.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = st.views.get(&st.store, &st.hf_metrics);
+            let _ = st.views.warm_sync(&st.store, &st.hf_metrics);
         })
         .await;
     }

@@ -22,7 +22,7 @@ use crate::policy::{
 };
 use crate::sidecars::{HfMetricsReader, LineageReader};
 use crate::store::{IngestOutcome, RelayStore};
-use crate::views::{EncodedJsonView, ViewsCache};
+use crate::views::{BuiltViews, EncodedJsonView, ViewsCache};
 
 const MAX_CONNS_PER_REMOTE_IP: usize = 64;
 const MAX_MSGS_PER_10S_WINDOW: usize = 300;
@@ -91,16 +91,49 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-fn json_view_response(
+fn get_views_swr(state: &Arc<AppState>) -> Arc<BuiltViews> {
+    let st = state.clone();
+    state.views.get_swr(
+        move |mut delay| {
+            tokio::spawn(async move {
+                loop {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let st_iter = st.clone();
+                    let needs_followup = tokio::task::spawn_blocking(move || {
+                        st_iter
+                            .views
+                            .run_background_revalidate(&st_iter.store, &st_iter.hf_metrics)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !needs_followup {
+                        break;
+                    }
+                    delay = Duration::from_millis(1500);
+                }
+            });
+        },
+        &state.hf_metrics,
+    )
+}
+
+async fn json_view_response(
     headers: &HeaderMap,
-    view: &EncodedJsonView,
+    view: Arc<EncodedJsonView>,
     cache_control: &'static str,
 ) -> Response {
     let use_gzip = accepts_gzip(headers);
     let body_bytes = if use_gzip {
         view.gzip.as_ref().clone()
-    } else {
+    } else if view.has_plain() {
         view.plain_bytes()
+    } else {
+        let v_clone = view.clone();
+        tokio::task::spawn_blocking(move || v_clone.plain_bytes())
+            .await
+            .unwrap_or_default()
     };
     let mut res = Response::builder()
         .status(StatusCode::OK)
@@ -142,8 +175,8 @@ async fn handle_snapshot(
     if method != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    let v = state.views.get(&state.store, &state.hf_metrics);
-    json_view_response(&headers, &v.snapshot, "public, max-age=120")
+    let snap = state.views.get_snapshot_async(state.clone()).await;
+    json_view_response(&headers, snap, "public, max-age=120").await
 }
 
 async fn handle_stats(
@@ -157,8 +190,8 @@ async fn handle_stats(
     if method != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    let v = state.views.get(&state.store, &state.hf_metrics);
-    json_view_response(&headers, &v.stats, "public, max-age=120")
+    let v = get_views_swr(&state);
+    json_view_response(&headers, Arc::new(v.stats.clone()), "public, max-age=120").await
 }
 
 async fn handle_catalog_index(
@@ -172,8 +205,8 @@ async fn handle_catalog_index(
     if method != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    let v = state.views.get(&state.store, &state.hf_metrics);
-    json_view_response(&headers, &v.catalog_index, "public, max-age=120")
+    let v = get_views_swr(&state);
+    json_view_response(&headers, Arc::new(v.catalog_index.clone()), "public, max-age=120").await
 }
 
 async fn handle_patches(
@@ -187,8 +220,8 @@ async fn handle_patches(
     if method != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    let v = state.views.get(&state.store, &state.hf_metrics);
-    json_view_response(&headers, &v.patches, "public, max-age=120")
+    let v = get_views_swr(&state);
+    json_view_response(&headers, Arc::new(v.patches.clone()), "public, max-age=120").await
 }
 
 async fn handle_lineage(method: Method, State(state): State<Arc<AppState>>) -> Response {
@@ -198,11 +231,10 @@ async fn handle_lineage(method: Method, State(state): State<Arc<AppState>>) -> R
     if method != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    plain_json_response(
-        StatusCode::OK,
-        state.lineage.read_json(),
-        Some("public, max-age=60"),
-    )
+    let body = tokio::task::spawn_blocking(move || state.lineage.read_json())
+        .await
+        .unwrap_or_else(|_| crate::sidecars::pre_genesis_lineage_json());
+    plain_json_response(StatusCode::OK, body, Some("public, max-age=60"))
 }
 
 async fn handle_hf_metrics(method: Method, State(state): State<Arc<AppState>>) -> Response {
@@ -212,11 +244,10 @@ async fn handle_hf_metrics(method: Method, State(state): State<Arc<AppState>>) -
     if method != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    plain_json_response(
-        StatusCode::OK,
-        state.hf_metrics.read().raw_json,
-        Some("public, max-age=300"),
-    )
+    let body = tokio::task::spawn_blocking(move || state.hf_metrics.read().raw_json)
+        .await
+        .unwrap_or_else(|_| r#"{"updatedAt":0,"metrics":{}}"#.into());
+    plain_json_response(StatusCode::OK, body, Some("public, max-age=300"))
 }
 
 async fn handle_model_file(
@@ -241,8 +272,8 @@ async fn handle_model_file(
         return upgrade_required_response();
     }
 
-    let views = state.views.get(&state.store, &state.hf_metrics);
-    let Some(meta) = views.model_lookup.get(&hash) else {
+    let views = get_views_swr(&state);
+    let Some(meta) = views.model_lookup.get(&hash).cloned() else {
         return plain_json_response(
             StatusCode::NOT_FOUND,
             r#"{"error":"not_found"}"#.to_string(),
@@ -250,53 +281,37 @@ async fn handle_model_file(
         );
     };
 
-    let Some(model_raw) = state.store.get_event_raw_by_id(&meta.model_event_id) else {
-        return plain_json_response(
-            StatusCode::NOT_FOUND,
-            r#"{"error":"not_found"}"#.to_string(),
-            None,
-        );
-    };
-    let model_val: Value = serde_json::from_str(&model_raw).unwrap_or(Value::Null);
+    let st = state.clone();
+    let body_opt = tokio::task::spawn_blocking(move || -> Option<String> {
+        let model_raw = st.store.get_event_raw_by_id(&meta.model_event_id)?;
+        let model_val: Value = serde_json::from_str(&model_raw).unwrap_or(Value::Null);
 
-    let health_val: Value = views
-        .health_event_id_by_hash
-        .get(&meta.x_tag)
-        .and_then(|hid| state.store.get_event_raw_by_id(hid))
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
+        let health_val: Value = views
+            .health_event_id_by_hash
+            .get(&meta.x_tag)
+            .and_then(|hid| st.store.get_event_raw_by_id(hid))
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
 
-    let likes = views.likes_by_hash.get(&meta.x_tag).copied().unwrap_or(0);
-    let hf_likes = views.hf_likes_by_hash.get(&meta.x_tag).copied().unwrap_or(0);
-    let trending = views
-        .trending_by_hash
-        .get(&meta.x_tag)
-        .copied()
-        .unwrap_or(0.0);
-    let trending_val: Value = if trending.fract() == 0.0 {
-        json!(trending as i64)
-    } else {
-        json!(trending)
-    };
+        let likes = views.likes_by_hash.get(&meta.x_tag).copied().unwrap_or(0);
+        let hf_likes = views.hf_likes_by_hash.get(&meta.x_tag).copied().unwrap_or(0);
+        let trending = views
+            .trending_by_hash
+            .get(&meta.x_tag)
+            .copied()
+            .unwrap_or(0.0);
+        let trending_val: Value = if trending.fract() == 0.0 {
+            json!(trending as i64)
+        } else {
+            json!(trending)
+        };
 
-    let mut seen_patch_ids = HashSet::new();
-    let mut patches: Vec<Value> = Vec::new();
-    if let Some(ids) = views.patch_ids_by_hash.get(&meta.x_tag) {
-        for pid in ids {
-            if seen_patch_ids.insert(pid.clone()) {
-                if let Some(raw) = state.store.get_event_raw_by_id(pid) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        patches.push(v);
-                    }
-                }
-            }
-        }
-    }
-    if !meta.d_tag_lower.is_empty() {
-        if let Some(ids) = views.patch_ids_by_base.get(&meta.d_tag_lower) {
+        let mut seen_patch_ids = HashSet::new();
+        let mut patches: Vec<Value> = Vec::new();
+        if let Some(ids) = views.patch_ids_by_hash.get(&meta.x_tag) {
             for pid in ids {
                 if seen_patch_ids.insert(pid.clone()) {
-                    if let Some(raw) = state.store.get_event_raw_by_id(pid) {
+                    if let Some(raw) = st.store.get_event_raw_by_id(pid) {
                         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                             patches.push(v);
                         }
@@ -304,17 +319,43 @@ async fn handle_model_file(
                 }
             }
         }
-    }
+        if !meta.d_tag_lower.is_empty() {
+            if let Some(ids) = views.patch_ids_by_base.get(&meta.d_tag_lower) {
+                for pid in ids {
+                    if seen_patch_ids.insert(pid.clone()) {
+                        if let Some(raw) = st.store.get_event_raw_by_id(pid) {
+                            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                                patches.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
-    let body = serde_json::to_string(&json!({
-        "model": model_val,
-        "health": health_val,
-        "likes": likes,
-        "hfLikes": hf_likes,
-        "trendingScore": trending_val,
-        "patches": patches,
-    }))
-    .unwrap_or_else(|_| r#"{"error":"internal"}"#.into());
+        Some(
+            serde_json::to_string(&json!({
+                "model": model_val,
+                "health": health_val,
+                "likes": likes,
+                "hfLikes": hf_likes,
+                "trendingScore": trending_val,
+                "patches": patches,
+            }))
+            .unwrap_or_else(|_| r#"{"error":"internal"}"#.into()),
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(body) = body_opt else {
+        return plain_json_response(
+            StatusCode::NOT_FOUND,
+            r#"{"error":"not_found"}"#.to_string(),
+            None,
+        );
+    };
 
     plain_json_response(StatusCode::OK, body, Some("public, max-age=120"))
 }
@@ -594,6 +635,8 @@ async fn handle_nip01_text(
                 IngestOutcome::Stored { affects_views } => {
                     if affects_views {
                         state.views.mark_dirty();
+                        // Proactively kick off coalesced background SWR revalidation on ingest
+                        let _ = get_views_swr(&state);
                     }
                     let ok_msg =
                         serde_json::to_string(&json!(["OK", event.id, true, ""])).unwrap();

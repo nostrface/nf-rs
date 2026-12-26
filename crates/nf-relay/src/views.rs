@@ -54,6 +54,10 @@ impl EncodedJsonView {
         }
     }
 
+    pub fn has_plain(&self) -> bool {
+        self.plain.is_some()
+    }
+
     pub fn plain_bytes(&self) -> Vec<u8> {
         if let Some(ref p) = self.plain {
             return p.as_ref().clone();
@@ -74,7 +78,6 @@ pub struct ModelLookupMeta {
 
 #[derive(Clone)]
 pub struct BuiltViews {
-    pub snapshot: EncodedJsonView,
     pub stats: EncodedJsonView,
     pub catalog_index: EncodedJsonView,
     pub patches: EncodedJsonView,
@@ -211,7 +214,6 @@ pub fn build_views_from_store(
 
     // Pass 1: Stream lightweight `kind:2005` health, `kind:7` likes, and `kind:2006` weight patches
     let mut health_by_pair: HashSet<String> = HashSet::new();
-    let mut health_raw_strings: Vec<String> = Vec::new();
     let mut health_by_hash: HashMap<String, LiveHealth> = HashMap::new();
     let mut health_event_id_by_hash: HashMap<String, String> = HashMap::new();
     let mut like_pubkeys_by_hash: HashMap<String, HashSet<String>> = HashMap::new();
@@ -237,7 +239,6 @@ pub fn build_views_from_store(
                     return;
                 }
                 health_by_pair.insert(key);
-                health_raw_strings.push(raw.to_string());
                 if let Some((h, live)) = parse_stored_health(&ev) {
                     let should_update = match health_by_hash.get(&h) {
                         None => true,
@@ -294,12 +295,7 @@ pub fn build_views_from_store(
         .map(|(h, set)| (h, set.len()))
         .collect();
 
-    // Pass 2: Stream `kind:2003` ONE row at a time — write raw JSON straight into GzEncoder for
-    // `/snapshot.json` (zero 80 MB raw buffer, zero `Vec<Event>`, zero `Vec<ParsedModelFile>` retained!).
-    let mut snap_gz = GzEncoder::new(Vec::with_capacity(8 * 1024 * 1024), Compression::fast());
-    let _ = write!(snap_gz, "{{\"generatedAt\":{generated_at},\"models\":[");
-    let mut first_model_in_snap = true;
-
+    // Pass 2: Stream `kind:2003` ONE row at a time (zero `Vec<Event>` / `Vec<ParsedModelFile>` retained).
     let mut seen_model_hash: HashSet<String> = HashSet::new();
     let mut model_lookup: HashMap<String, ModelLookupMeta> = HashMap::new();
     let mut hf_likes_by_hash: HashMap<String, u64> = HashMap::new();
@@ -328,12 +324,6 @@ pub fn build_views_from_store(
         if !seen_model_hash.insert(h.clone()) {
             return;
         }
-
-        if !first_model_in_snap {
-            let _ = snap_gz.write_all(b",");
-        }
-        first_model_in_snap = false;
-        let _ = snap_gz.write_all(raw.as_bytes());
 
         let meta = ModelLookupMeta {
             model_event_id: ev.id.clone(),
@@ -431,17 +421,6 @@ pub fn build_views_from_store(
             created_at: ev.created_at,
         });
     })?;
-
-    let _ = snap_gz.write_all(b"],\"health\":[");
-    for (idx, hraw) in health_raw_strings.iter().enumerate() {
-        if idx > 0 {
-            let _ = snap_gz.write_all(b",");
-        }
-        let _ = snap_gz.write_all(hraw.as_bytes());
-    }
-    let _ = snap_gz.write_all(b"]}");
-    drop(health_raw_strings);
-    let snapshot_gz_bytes = snap_gz.finish().unwrap_or_default();
 
     let mut top_indices: Vec<usize> = (0..archives.len()).collect();
     top_indices.sort_by(|&ia, &ib| {
@@ -644,7 +623,6 @@ pub fn build_views_from_store(
     let patches_view = EncodedJsonView::from_plain_vec(patches_buf, true);
 
     Ok(BuiltViews {
-        snapshot: EncodedJsonView::from_gzip_only(snapshot_gz_bytes),
         stats: stats_view,
         catalog_index: catalog_index_view,
         patches: patches_view,
@@ -658,16 +636,112 @@ pub fn build_views_from_store(
     })
 }
 
+/// Stream-build `/snapshot.json` straight into `GzEncoder` on-demand (for mirror bootstrap / Tor SSR),
+/// keeping it completely out of the frequent `/catalog-index.json` SWR loop.
+pub fn build_snapshot_from_store(
+    store: &RelayStore,
+    trusted_scrapers: &HashSet<String>,
+) -> Result<EncodedJsonView, String> {
+    let generated_at = now_secs();
+    let mut snap_gz = GzEncoder::new(Vec::with_capacity(8 * 1024 * 1024), Compression::fast());
+    let _ = write!(snap_gz, "{{\"generatedAt\":{generated_at},\"models\":[");
+
+    let mut first_model = true;
+    let mut seen_model_hash: HashSet<String> = HashSet::new();
+    let mut count = 0usize;
+    store.stream_view_events_by_kinds(&[2003], trusted_scrapers, |_kind, raw| {
+        if count >= 20_000 {
+            return;
+        }
+        let Ok(ev) = serde_json::from_str::<Event>(raw) else {
+            return;
+        };
+        let Some(m) = parse_model_event_with_opts(&ev, false) else {
+            return;
+        };
+        if !seen_model_hash.insert(m.info_hash_hex.to_ascii_lowercase()) {
+            return;
+        }
+        if !first_model {
+            let _ = snap_gz.write_all(b",");
+        }
+        first_model = false;
+        count += 1;
+        let _ = snap_gz.write_all(raw.as_bytes());
+    })?;
+
+    let _ = snap_gz.write_all(b"],\"health\":[");
+    let mut first_health = true;
+    let mut health_by_pair: HashSet<String> = HashSet::new();
+    store.stream_view_events_by_kinds(&[2005], trusted_scrapers, |_kind, raw| {
+        let Ok(ev) = serde_json::from_str::<Event>(raw) else {
+            return;
+        };
+        let Some(key) = tracker_scrape_key(&ev) else {
+            return;
+        };
+        if !trusted_scrapers.is_empty()
+            && !trusted_scrapers.contains(&ev.pubkey.to_ascii_lowercase())
+        {
+            return;
+        }
+        if !health_by_pair.insert(key) {
+            return;
+        }
+        if !first_health {
+            let _ = snap_gz.write_all(b",");
+        }
+        first_health = false;
+        let _ = snap_gz.write_all(raw.as_bytes());
+    })?;
+
+    let _ = snap_gz.write_all(b"]}");
+    let gz_bytes = snap_gz.finish().unwrap_or_default();
+    Ok(EncodedJsonView::from_gzip_only(gz_bytes))
+}
+
+fn empty_built_views() -> Arc<BuiltViews> {
+    Arc::new(BuiltViews {
+        stats: EncodedJsonView::from_plain_vec(
+            b"{\"generatedAt\":0,\"totalArchives\":0,\"models\":0,\"datasets\":0,\"totalBytes\":0,\"seeders\":0,\"leechers\":0,\"endangered\":0,\"verifiedCount\":0,\"topArchives\":[],\"archives\":[]}".to_vec(),
+            false,
+        ),
+        catalog_index: EncodedJsonView::from_plain_vec(
+            b"{\"v\":2,\"generatedAt\":0,\"totalArchives\":0,\"models\":0,\"datasets\":0,\"totalBytes\":0,\"seeders\":0,\"leechers\":0,\"endangered\":0,\"verifiedCount\":0,\"pubkeys\":[],\"rows\":[]}".to_vec(),
+            true,
+        ),
+        patches: EncodedJsonView::from_plain_vec(
+            b"{\"generatedAt\":0,\"totalPatches\":0,\"patches\":[]}".to_vec(),
+            true,
+        ),
+        model_lookup: HashMap::new(),
+        health_event_id_by_hash: HashMap::new(),
+        likes_by_hash: HashMap::new(),
+        hf_likes_by_hash: HashMap::new(),
+        trending_by_hash: HashMap::new(),
+        patch_ids_by_hash: HashMap::new(),
+        patch_ids_by_base: HashMap::new(),
+    })
+}
+
+const SNAPSHOT_TTL: Duration = Duration::from_secs(120);
+const HF_MTIME_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+
 struct CachedViewsState {
-    built: Option<Arc<BuiltViews>>,
+    built: Arc<BuiltViews>,
+    warmed: bool,
     hf_mtime_ns: Option<u128>,
+    last_hf_check: Option<Instant>,
     dirty: bool,
+    rebuilding: bool,
     last_built: Option<Instant>,
 }
 
 pub struct ViewsCache {
     trusted_scrapers: HashSet<String>,
     state: Mutex<CachedViewsState>,
+    snapshot_cache: Mutex<Option<(Instant, Arc<EncodedJsonView>)>>,
+    snapshot_build_lock: tokio::sync::Mutex<()>,
 }
 
 impl ViewsCache {
@@ -675,90 +749,168 @@ impl ViewsCache {
         Self {
             trusted_scrapers,
             state: Mutex::new(CachedViewsState {
-                built: None,
+                built: empty_built_views(),
+                warmed: false,
                 hf_mtime_ns: None,
+                last_hf_check: None,
                 dirty: true,
+                rebuilding: false,
                 last_built: None,
             }),
+            snapshot_cache: Mutex::new(None),
+            snapshot_build_lock: tokio::sync::Mutex::new(()),
         }
     }
 
     pub fn mark_dirty(&self) {
-        let mut guard = self.state.lock().unwrap();
-        guard.dirty = true;
+        {
+            let mut guard = self.state.lock().unwrap();
+            guard.dirty = true;
+        }
+        // Invalidate snapshot TTL only when dirty; next `/snapshot.json` rebuilds lazily
+        let mut snap_guard = self.snapshot_cache.lock().unwrap();
+        *snap_guard = None;
     }
 
-    pub fn get(&self, store: &RelayStore, hf_reader: &HfMetricsReader) -> Arc<BuiltViews> {
+    /// Synchronous warm at startup (called inside `spawn_blocking` before TCP bind).
+    pub fn warm_sync(&self, store: &RelayStore, hf_reader: &HfMetricsReader) -> Arc<BuiltViews> {
         let hf = hf_reader.read();
         {
-            let guard = self.state.lock().unwrap();
-            if let Some(ref existing) = guard.built {
-                let hf_same = guard.hf_mtime_ns == hf.mtime_ns;
-                let within_coalesce = guard
-                    .last_built
-                    .map(|t| t.elapsed() < VIEW_REBUILD_COALESCE)
-                    .unwrap_or(false);
-                if (!guard.dirty && hf_same) || (within_coalesce && hf_same) {
-                    return existing.clone();
-                }
-            }
+            let mut guard = self.state.lock().unwrap();
+            guard.dirty = false;
+            guard.rebuilding = true;
         }
-
+        let res = build_views_from_store(store, &self.trusted_scrapers, &hf.by_model_id);
         let mut guard = self.state.lock().unwrap();
-        if let Some(ref existing) = guard.built {
-            let hf_same = guard.hf_mtime_ns == hf.mtime_ns;
-            let within_coalesce = guard
-                .last_built
-                .map(|t| t.elapsed() < VIEW_REBUILD_COALESCE)
-                .unwrap_or(false);
-            if (!guard.dirty && hf_same) || (within_coalesce && hf_same) {
-                return existing.clone();
-            }
-        }
-
-        match build_views_from_store(store, &self.trusted_scrapers, &hf.by_model_id) {
+        guard.rebuilding = false;
+        let now = Instant::now();
+        guard.last_hf_check = Some(now);
+        match res {
             Ok(built) => {
                 let arc = Arc::new(built);
-                guard.built = Some(arc.clone());
+                guard.built = arc.clone();
+                guard.warmed = true;
                 guard.hf_mtime_ns = hf.mtime_ns;
-                guard.dirty = false;
-                guard.last_built = Some(Instant::now());
+                guard.last_built = Some(now);
                 arc
             }
             Err(e) => {
-                eprintln!("[nf-relay] warning building HTTP views: {e}");
-                if let Some(ref existing) = guard.built {
-                    existing.clone()
+                eprintln!("[nf-relay] warning warming HTTP views: {e}");
+                guard.warmed = true;
+                guard.built.clone()
+            }
+        }
+    }
+
+    /// True Stale-While-Revalidate (SWR) view lookup:
+    /// - Returns the current `Arc<BuiltViews>` in O(1) (<0.05ms) without EVER blocking Tokio workers!
+    /// - If `dirty` (or `hf-metrics.json` mtime changed), spawns at most ONE background
+    ///   `spawn_blocking` revalidation task coalesced by `VIEW_REBUILD_COALESCE` (`1.5s`).
+    pub fn get_swr<F>(&self, spawn_revalidate: F, hf_reader: &HfMetricsReader) -> Arc<BuiltViews>
+    where
+        F: FnOnce(Duration),
+    {
+        let mut should_check_hf = false;
+        {
+            let guard = self.state.lock().unwrap();
+            if guard
+                .last_hf_check
+                .map(|t| t.elapsed() >= HF_MTIME_CHECK_INTERVAL)
+                .unwrap_or(true)
+            {
+                should_check_hf = true;
+            }
+        }
+        if should_check_hf {
+            let hf_mtime = hf_reader.peek_mtime_ns();
+            let mut guard = self.state.lock().unwrap();
+            guard.last_hf_check = Some(Instant::now());
+            if guard.hf_mtime_ns != hf_mtime {
+                guard.dirty = true;
+            }
+        }
+
+        let mut guard = self.state.lock().unwrap();
+        let current = guard.built.clone();
+        if guard.dirty && !guard.rebuilding {
+            guard.rebuilding = true;
+            let delay = match guard.last_built {
+                Some(last) => VIEW_REBUILD_COALESCE.saturating_sub(last.elapsed()),
+                None => Duration::ZERO,
+            };
+            drop(guard);
+            spawn_revalidate(delay);
+        }
+        current
+    }
+
+    /// Runs inside the background SWR task to rebuild and atomically swap `BuiltViews`.
+    /// Returns `true` if new events arrived while rebuilding so a coalesced follow-up pass is needed.
+    pub fn run_background_revalidate(&self, store: &RelayStore, hf_reader: &HfMetricsReader) -> bool {
+        let hf = hf_reader.read();
+        {
+            let mut guard = self.state.lock().unwrap();
+            guard.dirty = false;
+        }
+        match build_views_from_store(store, &self.trusted_scrapers, &hf.by_model_id) {
+            Ok(built) => {
+                let mut guard = self.state.lock().unwrap();
+                guard.built = Arc::new(built);
+                guard.warmed = true;
+                guard.hf_mtime_ns = hf.mtime_ns;
+                guard.last_hf_check = Some(Instant::now());
+                guard.last_built = Some(Instant::now());
+                if guard.dirty {
+                    // Keep `rebuilding = true` so the caller loops after VIEW_REBUILD_COALESCE
+                    true
                 } else {
-                    let empty = Arc::new(BuiltViews {
-                        snapshot: EncodedJsonView::from_plain_vec(
-                            b"{\"generatedAt\":0,\"models\":[],\"health\":[]}".to_vec(),
-                            false,
-                        ),
-                        stats: EncodedJsonView::from_plain_vec(
-                            b"{\"generatedAt\":0,\"totalArchives\":0,\"models\":0,\"datasets\":0,\"totalBytes\":0,\"seeders\":0,\"leechers\":0,\"endangered\":0,\"verifiedCount\":0,\"topArchives\":[],\"archives\":[]}".to_vec(),
-                            false,
-                        ),
-                        catalog_index: EncodedJsonView::from_plain_vec(
-                            b"{\"v\":2,\"generatedAt\":0,\"totalArchives\":0,\"models\":0,\"datasets\":0,\"totalBytes\":0,\"seeders\":0,\"leechers\":0,\"endangered\":0,\"verifiedCount\":0,\"pubkeys\":[],\"rows\":[]}".to_vec(),
-                            true,
-                        ),
-                        patches: EncodedJsonView::from_plain_vec(
-                            b"{\"generatedAt\":0,\"totalPatches\":0,\"patches\":[]}".to_vec(),
-                            true,
-                        ),
-                        model_lookup: HashMap::new(),
-                        health_event_id_by_hash: HashMap::new(),
-                        likes_by_hash: HashMap::new(),
-                        hf_likes_by_hash: HashMap::new(),
-                        trending_by_hash: HashMap::new(),
-                        patch_ids_by_hash: HashMap::new(),
-                        patch_ids_by_base: HashMap::new(),
-                    });
-                    guard.built = Some(empty.clone());
-                    empty
+                    guard.rebuilding = false;
+                    false
+                }
+            }
+            Err(e) => {
+                eprintln!("[nf-relay] warning revalidating HTTP views: {e}");
+                let mut guard = self.state.lock().unwrap();
+                guard.rebuilding = false;
+                false
+            }
+        }
+    }
+
+    /// Lazy singleflight `/snapshot.json` builder running strictly on `spawn_blocking`.
+    pub async fn get_snapshot_async(&self, store_arc: Arc<crate::server::AppState>) -> Arc<EncodedJsonView> {
+        {
+            let guard = self.snapshot_cache.lock().unwrap();
+            if let Some((built_at, ref view)) = *guard {
+                if built_at.elapsed() < SNAPSHOT_TTL {
+                    return view.clone();
                 }
             }
         }
+        let _singleflight = self.snapshot_build_lock.lock().await;
+        {
+            let guard = self.snapshot_cache.lock().unwrap();
+            if let Some((built_at, ref view)) = *guard {
+                if built_at.elapsed() < SNAPSHOT_TTL {
+                    return view.clone();
+                }
+            }
+        }
+        let trusted = self.trusted_scrapers.clone();
+        let st = store_arc.clone();
+        let built = tokio::task::spawn_blocking(move || build_snapshot_from_store(&st.store, &trusted))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .map(Arc::new)
+            .unwrap_or_else(|| {
+                Arc::new(EncodedJsonView::from_plain_vec(
+                    b"{\"generatedAt\":0,\"models\":[],\"health\":[]}".to_vec(),
+                    false,
+                ))
+            });
+        let mut guard = self.snapshot_cache.lock().unwrap();
+        *guard = Some((Instant::now(), built.clone()));
+        built
     }
 }
