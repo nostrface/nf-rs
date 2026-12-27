@@ -406,6 +406,79 @@ fn is_valid_revision(rev: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Validate a kind:2003 `d` / `model_id` against path traversal and control characters.
+pub fn is_safe_model_id(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 256 || raw.trim().is_empty() {
+        return false;
+    }
+    if raw.starts_with('/') || raw.ends_with('/') || raw.contains('\\') {
+        return false;
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    raw.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn percent_decode_segment(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Sanitize an optional `upstream` URL tag: require http(s), no credentials,
+/// and no raw or percent-encoded `.` / `..` path traversal segments.
+pub fn sanitize_upstream_url(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let after_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else {
+        return None;
+    };
+    let (authority, rest) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], Some(&after_scheme[idx..])),
+        None => (after_scheme.split(['?', '#']).next().unwrap_or(""), None),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(path_and_query) = rest {
+        let raw_path = path_and_query.split(['?', '#']).next().unwrap_or("");
+        for seg in raw_path.split('/') {
+            let decoded = percent_decode_segment(seg)?;
+            if decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\') {
+                return None;
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
 /// Verify the signature (strict) and extract structured fields.
 /// Returns None for wrong kind, bad signature, future timestamp, invalid infohash,
 /// invalid revision/file size, or missing required tags.
@@ -466,6 +539,9 @@ pub fn parse_model_event_with_opts(
         },
         None => first("d")?,
     };
+    if !is_safe_model_id(&model_id) {
+        return None;
+    }
 
     let mut info_hash_v2: Option<String> = None;
     let mut oap_content_id: Option<String> = None;
@@ -630,7 +706,7 @@ pub fn parse_model_event_with_opts(
         oap_content_id,
         model_type,
         revision,
-        upstream: first("upstream"),
+        upstream: sanitize_upstream_url(first("upstream")),
         formats,
         total_size,
         trackers,

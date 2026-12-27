@@ -624,3 +624,84 @@ async fn req_flood_filter_cap_and_forwarded_ip_enforcement() {
 
     relay.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nip09_tombstone_prevents_resurrection_and_traversal_d_rejected() {
+    let relay = start_relay(RelayConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        ..RelayConfig::default()
+    })
+    .await
+    .expect("start_relay");
+
+    let sk = [0x42u8; 32];
+    let now = now_secs();
+
+    // 1. Path traversal `d` tag (`../etc`) must be rejected at ingest
+    let bad_d = finalize_event(
+        &EventTemplate {
+            kind: 2003,
+            created_at: now,
+            tags: vec![
+                vec!["title".into(), "../etc".into()],
+                vec!["d".into(), "../etc".into()],
+                vec!["x".into(), "a".repeat(40)],
+            ],
+            content: String::new(),
+        },
+        &sk,
+    );
+
+    // 2. Out-of-order NIP-09 deletion tombstone: kind:5 arrives BEFORE target event
+    let target = finalize_event(
+        &EventTemplate {
+            kind: 2003,
+            created_at: now - 10,
+            tags: vec![
+                vec!["title".into(), "org/retracted".into()],
+                vec!["d".into(), "org/retracted".into()],
+                vec!["x".into(), "b".repeat(40)],
+                vec!["upstream".into(), "https://huggingface.co/../etc".into()],
+            ],
+            content: String::new(),
+        },
+        &sk,
+    );
+    let del = finalize_event(
+        &EventTemplate {
+            kind: 5,
+            created_at: now,
+            tags: vec![vec!["e".into(), target.id.clone()]],
+            content: "cleanup".into(),
+        },
+        &sk,
+    );
+
+    let url = relay.url.clone();
+    tokio::task::spawn_blocking(move || {
+        let pool = RelayPool::new(vec![url], Some(RelayPoolOptions::default()));
+        let _ = pool.connect();
+        assert!(
+            !pool.publish(&bad_d).unwrap().accepted,
+            "../etc d tag must be rejected"
+        );
+        assert!(
+            pool.publish(&del).unwrap().accepted,
+            "kind:5 deletion must be accepted"
+        );
+        assert!(
+            !pool.publish(&target).unwrap().accepted,
+            "target event already tombstoned by kind:5 must not be resurrected"
+        );
+        pool.close();
+    })
+    .await
+    .unwrap();
+
+    // 3. Verify sanitize_upstream_url strips traversal while preserving clean HF URLs
+    assert!(nf_core::nip35::sanitize_upstream_url(Some("https://huggingface.co/../etc".into())).is_none());
+    assert!(nf_core::nip35::sanitize_upstream_url(Some("https://huggingface.co/Qwen/Qwen3-0.6B-FP8".into())).is_some());
+
+    relay.close().await;
+}

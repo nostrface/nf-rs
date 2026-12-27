@@ -243,6 +243,29 @@ fn trim_group_tx(
     Ok(())
 }
 
+fn is_deleted_by_author_tx(
+    conn: &Connection,
+    event_id: &str,
+    pubkey: &str,
+) -> Result<bool, String> {
+    let hit: Option<i32> = conn
+        .query_row(
+            "SELECT 1
+             FROM events d
+             JOIN event_tags et ON et.event_id = d.id
+             WHERE d.kind = ?1
+               AND d.pubkey = ?2
+               AND et.tag_name = 'e'
+               AND et.tag_value = ?3
+             LIMIT 1",
+            params![DELETION_KIND as i64, pubkey, event_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("sqlite tombstone check: {e}"))?;
+    Ok(hit.is_some())
+}
+
 fn apply_deletion_tx(conn: &Connection, del: &Event) -> Result<usize, String> {
     let mut deleted = 0usize;
     for t in &del.tags {
@@ -548,6 +571,7 @@ impl RelayStore {
         let mut inserted = 0usize;
         let mut touched_groups: HashSet<RetentionGroup> = HashSet::new();
         let mut new_participants: Vec<String> = Vec::new();
+        let mut batch_deletions: Vec<&Event> = Vec::new();
         let mut had_deletion = false;
 
         for (ev, raw_json) in &prepared {
@@ -555,8 +579,13 @@ impl RelayStore {
                 skipped += 1;
                 continue;
             }
+            if ev.kind != DELETION_KIND && is_deleted_by_author_tx(&tx, &ev.id, &ev.pubkey)? {
+                skipped += 1;
+                continue;
+            }
             if ev.kind == DELETION_KIND {
                 let _ = apply_deletion_tx(&tx, ev)?;
+                batch_deletions.push(ev);
                 had_deletion = true;
             }
             let rk = replacement_key(ev);
@@ -571,6 +600,11 @@ impl RelayStore {
             } else {
                 skipped += 1;
             }
+        }
+        // Replay any deletions seen earlier in this batch so newest-first batch sync
+        // cannot resurrect events that appeared later in the same batch.
+        for del in batch_deletions {
+            let _ = apply_deletion_tx(&tx, del)?;
         }
 
         for grp in touched_groups {
@@ -728,7 +762,7 @@ impl RelayStore {
 
         let rep_key = replacement_key(event);
         let group = retention_group(event.kind);
-        let res = (|| -> Result<bool, String> {
+        let res = (|| -> Result<Option<bool>, String> {
             let tx = guard
                 .conn
                 .unchecked_transaction()
@@ -743,7 +777,13 @@ impl RelayStore {
                 .optional()
                 .map_err(|e| format!("sqlite dup: {e}"))?;
             if dup.is_some() {
-                return Ok(false);
+                return Ok(Some(false));
+            }
+            // NIP-09 tombstone guard: reject events already deleted by their author
+            if event.kind != DELETION_KIND
+                && is_deleted_by_author_tx(&tx, &event.id, &event.pubkey)?
+            {
+                return Ok(None);
             }
             if event.kind == DELETION_KIND {
                 let _ = apply_deletion_tx(&tx, event)?;
@@ -753,11 +793,11 @@ impl RelayStore {
                 trim_group_tx(&tx, group, self.chat_limit)?;
             }
             tx.commit().map_err(|e| format!("sqlite commit: {e}"))?;
-            Ok(inserted)
+            Ok(Some(inserted))
         })();
 
         match res {
-            Ok(true) => {
+            Ok(Some(true)) => {
                 if is_participant_kind(event.kind) {
                     guard
                         .known_participants
@@ -772,7 +812,10 @@ impl RelayStore {
                     affects_views: affects_http_views(event.kind),
                 }
             }
-            Ok(false) => IngestOutcome::Duplicate,
+            Ok(Some(false)) => IngestOutcome::Duplicate,
+            Ok(None) => IngestOutcome::Rejected(
+                "deleted: event was deleted by author (NIP-09)".into(),
+            ),
             Err(e) => {
                 eprintln!("[nf-relay] sqlite ingest error: {e}");
                 IngestOutcome::Rejected("error: internal storage error".into())
