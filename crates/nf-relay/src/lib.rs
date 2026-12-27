@@ -12,10 +12,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Semaphore};
 
 use crate::policy::is_hex_len;
-use crate::server::{build_router, AppState, BroadcastEvent};
+use crate::server::{build_router, AppState, BroadcastEvent, MAX_GLOBAL_INFLIGHT_REQS};
 use crate::sidecars::{HfMetricsReader, LineageReader};
 use crate::store::RelayStore;
 use crate::views::ViewsCache;
@@ -185,6 +185,7 @@ pub async fn start_relay(cfg: RelayConfig) -> Result<RelayHandle, String> {
         trusted_scrapers: trusted,
         broadcast_tx,
         conns_by_ip: Mutex::new(HashMap::new()),
+        req_sem: Arc::new(Semaphore::new(MAX_GLOBAL_INFLIGHT_REQS)),
         shutting_down: std::sync::atomic::AtomicBool::new(false),
         bg_tasks: Mutex::new(Vec::new()),
     });

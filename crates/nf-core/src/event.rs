@@ -8,7 +8,7 @@ use k256::schnorr::{SigningKey, VerifyingKey};
 
 /// True when `secret_key` is a valid non-zero secp256k1 scalar (`1 <= k < n`).
 pub fn is_valid_secret_key(secret_key: &[u8; 32]) -> bool {
-    SigningKey::from_bytes(secret_key.as_slice()).is_ok()
+    SigningKey::from_bytes(secret_key.into()).is_ok()
 }
 
 /// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
@@ -30,13 +30,13 @@ pub fn generate_secret_key() -> Result<[u8; 32], String> {
 
 /// 32-byte hex pubkey for a secret scalar (BIP-340 x-only).
 pub fn pubkey_from_secret(secret_key: &[u8; 32]) -> String {
-    let sk = SigningKey::from_bytes(secret_key.as_slice()).expect("secret key is a valid scalar");
+    let sk = SigningKey::from_bytes(secret_key.into()).expect("secret key is a valid scalar");
     hex::encode(sk.verifying_key().to_bytes())
 }
 
 /// Schnorr-sign a raw 32-byte NIP-01 event id (BIP-340 without double-hashing), 64-byte hex.
 pub fn sign_id(secret_key: &[u8; 32], id_bytes: &[u8]) -> String {
-    let sk = SigningKey::from_bytes(secret_key.as_slice()).expect("secret key is a valid scalar");
+    let sk = SigningKey::from_bytes(secret_key.into()).expect("secret key is a valid scalar");
     let mut aux_rand = [0u8; 32];
     let _ = getrandom::fill(&mut aux_rand);
     hex::encode(
@@ -51,10 +51,13 @@ pub fn verify_sig(pubkey_hex: &str, id_bytes: &[u8], sig_hex: &str) -> bool {
     let Ok(pk_bytes) = hex::decode(pubkey_hex) else {
         return false;
     };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+        return false;
+    };
     let Ok(sig_bytes) = hex::decode(sig_hex) else {
         return false;
     };
-    let Ok(vk) = VerifyingKey::from_bytes(pk_bytes.as_slice()) else {
+    let Ok(vk) = VerifyingKey::from_bytes((&pk_arr).into()) else {
         return false;
     };
     let Ok(sig) = k256::schnorr::Signature::try_from(sig_bytes.as_slice()) else {

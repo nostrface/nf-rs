@@ -368,12 +368,13 @@ fn torznab_200_with_items_when_loader_ok() {
     assert_eq!(serde_json::from_str::<Value>(&body2).unwrap()["count"], 1);
 }
 
-// ---- (e) scrape --publish: kind-2005 events + publish{events,accepted,...} ----
+// ---- (e) scrape --publish: fail closed without live tracker scraping ----
 
 #[test]
-fn scrape_publish_emits_publish_key_with_kind2005() {
-    // fact #8004 item 7 / scrape.ts:91-116: --publish signs and publishes
-    // kind-2005 swarm-health events and emits publish{events,accepted,skipped,ids}
+fn scrape_publish_fails_closed_without_live_tracker_scrape() {
+    // Security fix: live BitTorrent tracker scraping is not implemented in this
+    // build, so `--publish` must refuse to sign unverified kind-2003 self-reported
+    // `seeders` tags as authoritative kind-2005 `tracker-scrape` telemetry.
     let event = make_model_event_with_content("org/publish-model", b"x", Some(3));
     let t = MockTransport::with_models(vec![event]);
     let (code, out) = run(
@@ -388,33 +389,21 @@ fn scrape_publish_emits_publish_key_with_kind2005() {
         ],
         &t,
     );
-    assert_eq!(code, 0);
+    assert_eq!(code, 1, "scrape --publish must fail closed; out={out}");
     let v: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["ok"], true);
-    let publish = v["publish"].as_object().expect("publish key present");
-    assert_eq!(publish["events"], 1);
-    assert_eq!(publish["accepted"], 1);
-    assert_eq!(publish["skipped"], 0);
+    assert_eq!(v["ok"], false);
     assert!(
-        publish.get("rejected").is_none(),
-        "rejected must be absent when empty: {publish:?}"
+        v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("live BitTorrent tracker scraping"),
+        "error should explain why --publish was refused: {out}"
     );
-    let ids = publish["ids"].as_array().unwrap();
-    assert_eq!(ids.len(), 1);
     let publishes = t.publishes.lock().unwrap();
-    let health = publishes
-        .iter()
-        .find(|e| e.kind == 2005)
-        .expect("kind-2005 swarm-health event published");
-    assert_eq!(health.id, ids[0].as_str().unwrap());
-    // seeders tag value carried into the health event
-    let seeders_tag = health
-        .tags
-        .iter()
-        .find(|t| t.first().map(|s| s.as_str()) == Some("seeders"))
-        .and_then(|t| t.get(1))
-        .cloned();
-    assert_eq!(seeders_tag.as_deref(), Some("3"));
+    assert!(
+        publishes.is_empty(),
+        "no fake kind-2005 events may be published"
+    );
 }
 
 #[test]

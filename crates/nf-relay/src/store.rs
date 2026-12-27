@@ -16,7 +16,7 @@ use crate::policy::{
     affects_http_views, is_allowed_stored_kind, is_ephemeral_kind, is_participant_kind,
     is_valid_nip59_gift_wrap, matches_filter, max_event_bytes_for_kind, replacement_key,
     retention_group, validate_stored_event_structure, RetentionGroup, DELETION_KIND,
-    MAX_FUTURE_SKEW_SEC, MAX_PAYLOAD_BYTES, MAX_REQ_LIMIT,
+    MAX_FILTER_ARRAY_LEN, MAX_FUTURE_SKEW_SEC, MAX_PAYLOAD_BYTES, MAX_REQ_LIMIT,
 };
 
 const MAX_JSON_OBJECT_STREAM_BYTES: usize = MAX_PAYLOAD_BYTES * 2;
@@ -923,7 +923,11 @@ fn query_single_filter_sql(
         if arr.is_empty() {
             return Ok(Vec::new());
         }
-        let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        let strs: Vec<&str> = arr
+            .iter()
+            .take(MAX_FILTER_ARRAY_LEN)
+            .filter_map(|v| v.as_str())
+            .collect();
         if strs.is_empty() {
             return Ok(Vec::new());
         }
@@ -946,6 +950,7 @@ fn query_single_filter_sql(
         }
         let ints: Vec<i64> = arr
             .iter()
+            .take(MAX_FILTER_ARRAY_LEN)
             .filter_map(|v| v.as_u64().map(|n| n as i64))
             .collect();
         if ints.is_empty() {
@@ -971,7 +976,11 @@ fn query_single_filter_sql(
             return Ok(Vec::new());
         };
         if !arr.is_empty() {
-            let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+            let strs: Vec<&str> = arr
+            .iter()
+            .take(MAX_FILTER_ARRAY_LEN)
+            .filter_map(|v| v.as_str())
+            .collect();
             if strs.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1013,7 +1022,11 @@ fn query_single_filter_sql(
             needs_post_filter = true;
             continue;
         }
-        let strs: Vec<&str> = wanted.iter().filter_map(|v| v.as_str()).collect();
+        let strs: Vec<&str> = wanted
+            .iter()
+            .take(MAX_FILTER_ARRAY_LEN)
+            .filter_map(|v| v.as_str())
+            .collect();
         if strs.is_empty() {
             return Ok(Vec::new());
         }

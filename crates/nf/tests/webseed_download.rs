@@ -145,6 +145,7 @@ struct TestServer {
 
 impl TestServer {
     fn start() -> Self {
+        std::env::set_var("NF_ALLOW_LOOPBACK_WEBSEEDS", "1");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
         let port = listener.local_addr().expect("local addr").port();
         let routes = Arc::new(Mutex::new(HashMap::new()));

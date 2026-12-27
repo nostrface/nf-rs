@@ -69,23 +69,8 @@ pub fn load_or_create_publisher_key(key_path: &Path) -> Res<([u8; 32], bool)> {
     let sk = nf_core::event::generate_secret_key()
         .map_err(|e| format!("claim: generate publisher key: {e}"))?;
     let encoded = encode_nsec(&sk);
-    if let Some(parent) = key_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("claim: create config dir {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-    fs::write(key_path, format!("{encoded}\n"))
+    crate::util::write_secret_file(key_path, &format!("{encoded}\n"))
         .map_err(|e| format!("claim: write publisher key {}: {e}", key_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("claim: chmod 0600 {}: {e}", key_path.display()))?;
-    }
     Ok((sk, true))
 }
 

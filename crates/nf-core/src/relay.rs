@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -98,8 +98,40 @@ fn parse_ws_host_port(url: &str) -> Result<(String, u16), String> {
     }
 }
 
+static NOSTR_PROXY_OVERRIDE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+/// Process-wide, thread-safe override for `--nostr-proxy` (avoids calling
+/// `std::env::set_var` in multi-threaded processes).
+pub fn set_nostr_proxy_override(proxy: Option<&str>) {
+    let lock = NOSTR_PROXY_OVERRIDE.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = proxy
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+    }
+}
+
+/// Effective Nostr proxy: CLI `--nostr-proxy` override if set, otherwise `NF_NOSTR_PROXY`.
+pub fn effective_nostr_proxy() -> Option<String> {
+    if let Some(lock) = NOSTR_PROXY_OVERRIDE.get() {
+        if let Ok(guard) = lock.read() {
+            if let Some(ref p) = *guard {
+                return Some(p.clone());
+            }
+        }
+    }
+    std::env::var("NF_NOSTR_PROXY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn active_relay_proxy() -> Option<String> {
-    for k in ["NF_NOSTR_PROXY", "ALL_PROXY", "all_proxy"] {
+    if let Some(p) = effective_nostr_proxy() {
+        return Some(p);
+    }
+    for k in ["ALL_PROXY", "all_proxy"] {
         if let Ok(v) = std::env::var(k) {
             let t = v.trim();
             if !t.is_empty() {

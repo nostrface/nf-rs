@@ -632,18 +632,38 @@ pub fn launch_agent_plist(args: &[String], log_path: &str, path_env: &str) -> St
     lines.join("\n")
 }
 
+/// Escape one argument token for systemd `ExecStart=` (`systemd.syntax(7)`).
+/// Strips `\r`, `\n`, and other control characters to prevent directive injection,
+/// and escapes `\`, `"`, and `$` inside double-quoted tokens.
+fn escape_systemd_exec_arg(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let needs_quotes = clean.is_empty()
+        || clean
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | ';' | '&' | '|' | '`'));
+    if !needs_quotes {
+        return clean;
+    }
+    let mut out = String::with_capacity(clean.len() + 4);
+    out.push('"');
+    for c in clean.chars() {
+        match c {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '$' => out.push_str("$$"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Linux systemd user unit (pledge.ts:352-368): nostrface-seeder.service,
 /// Restart=always, Nice=15, IOSchedulingClass=idle.
 pub fn systemd_unit(args: &[String]) -> String {
     let exec_start = args
         .iter()
-        .map(|a| {
-            if a.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'')) {
-                format!("\"{a}\"")
-            } else {
-                a.clone()
-            }
-        })
+        .map(|a| escape_systemd_exec_arg(a))
         .collect::<Vec<String>>()
         .join(" ");
     [

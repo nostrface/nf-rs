@@ -454,6 +454,76 @@ pub fn run_seed(
     run_seed_with_args(input, None, transport, out)
 }
 
+/// Select the best matching `kind:2003` event for `nf seed`, enforcing
+/// `--author` / `NF_TRUSTED_AUTHORS` allowlists (fail-closed if any author was
+/// requested) and preferring `OFFICIAL_NOSTRFACE_PUBKEY` when no explicit
+/// allowlist is supplied (matching `download.rs` and `hf_proxy.rs`).
+pub fn select_seed_event(
+    events: Vec<nf_core::nip35::ParsedModelEvent>,
+    lookup_id: &str,
+    by_oap: bool,
+    revision: Option<&str>,
+    authors: &[String],
+) -> Option<nf_core::nip35::ParsedModelEvent> {
+    let target_lower = lookup_id.trim().to_ascii_lowercase();
+    let enforce_authors = !authors.is_empty();
+    let author_set: std::collections::HashSet<String> = authors
+        .iter()
+        .map(|a| crate::cross_seed::normalize_author_key(a))
+        .filter(|a| !a.is_empty())
+        .collect();
+
+    let mut best: Option<nf_core::nip35::ParsedModelEvent> = None;
+    for ev in events {
+        if by_oap {
+            let matched = ev
+                .oap_content_id
+                .as_deref()
+                .map(|id| id.eq_ignore_ascii_case(&target_lower))
+                .unwrap_or(false);
+            if !matched {
+                continue;
+            }
+        } else if ev.model_id != lookup_id {
+            continue;
+        }
+        if enforce_authors && !author_set.contains(&ev.event.pubkey.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(rev) = revision {
+            if ev.revision.as_deref() != Some(rev) {
+                continue;
+            }
+        }
+        let replace = match best.as_ref() {
+            None => true,
+            Some(b) => {
+                if !enforce_authors {
+                    let ev_trusted = ev
+                        .event
+                        .pubkey
+                        .eq_ignore_ascii_case(crate::download::OFFICIAL_NOSTRFACE_PUBKEY);
+                    let b_trusted = b
+                        .event
+                        .pubkey
+                        .eq_ignore_ascii_case(crate::download::OFFICIAL_NOSTRFACE_PUBKEY);
+                    if ev_trusted != b_trusted {
+                        ev_trusted
+                    } else {
+                        ev.event.created_at > b.event.created_at
+                    }
+                } else {
+                    ev.event.created_at > b.event.created_at
+                }
+            }
+        };
+        if replace {
+            best = Some(ev);
+        }
+    }
+    best
+}
+
 pub fn run_seed_with_args(
     input: &SeedInput,
     args: Option<&crate::args::ParsedArgs>,
@@ -495,33 +565,13 @@ pub fn run_seed_with_args(
         Err(_) => Vec::new(),
     };
 
-    let mut best: Option<nf_core::nip35::ParsedModelEvent> = None;
-    for ev in events {
-        if by_oap {
-            let matched = ev
-                .oap_content_id
-                .as_deref()
-                .map(|id| id.eq_ignore_ascii_case(&target_lower))
-                .unwrap_or(false);
-            if !matched {
-                continue;
-            }
-        } else if ev.model_id != lookup_id {
-            continue;
-        }
-        if let Some(rev) = input.revision.as_deref() {
-            if ev.revision.as_deref() != Some(rev) {
-                continue;
-            }
-        }
-        if best
-            .as_ref()
-            .map(|b| ev.event.created_at > b.event.created_at)
-            .unwrap_or(true)
-        {
-            best = Some(ev);
-        }
-    }
+    let best = select_seed_event(
+        events,
+        &lookup_id,
+        by_oap,
+        input.revision.as_deref(),
+        &input.authors,
+    );
 
     let parsed_owned = match best {
         Some(ev) => ev,

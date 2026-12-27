@@ -514,6 +514,38 @@ pub fn clean_canonicalize<P: AsRef<Path>>(p: P) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(p.as_ref()).map(strip_verbatim_prefix)
 }
 
+/// Write a secret file (e.g. `nsec`) atomically with `0o600` permissions on Unix
+/// (and `O_NOFOLLOW` to refuse symlink targets), hardening existing file mode too.
+pub fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Rename `from` -> `to`, retrying with short exponential backoff on transient
 /// Windows `PermissionDenied` / sharing violations (`ERROR_ACCESS_DENIED = 5`,
 /// `ERROR_SHARING_VIOLATION = 32`) caused by Windows Defender / Search Indexer.
@@ -629,5 +661,36 @@ mod win_compat_tests {
             Some(PathBuf::from(r"D:\Users\svc"))
         );
         assert_eq!(resolve_home_from_vars(None, Some(""), Some("C:"), None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_file_enforces_0600_mode_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("nf-util-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_path = dir.join("nkey");
+        write_secret_file(&key_path, "nsec1testsecret\n").unwrap();
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secret key file must have 0o600 permissions");
+
+        // Rewriting an existing looser-mode file must also tighten permissions to 0o600.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_secret_file(&key_path, "nsec1updated\n").unwrap();
+        let mode2 = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600);
+
+        // Symlink target must be rejected via O_NOFOLLOW.
+        let target = dir.join("victim");
+        std::fs::write(&target, b"untouched").unwrap();
+        let link = dir.join("nkey-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_secret_file(&link, "nsec1evil\n").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

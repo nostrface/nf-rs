@@ -242,18 +242,25 @@ pub fn hash_hybrid_files(
     if input_files.is_empty() {
         return Err("hybrid torrent: at least one file is required".into());
     }
-    let mut seen: Vec<String> = Vec::with_capacity(input_files.len());
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(input_files.len());
+    let mut dirs: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for f in input_files {
         validate_path(&f.path)?;
-        if seen.iter().any(|p| p == &f.path) {
+        if !seen.insert(f.path.as_str()) {
             return Err(format!("hybrid torrent: duplicate path \"{}\"", f.path));
         }
-        seen.push(f.path.clone());
+        for (slash_idx, _) in f.path.match_indices('/') {
+            dirs.insert(&f.path[..slash_idx]);
+        }
     }
     for f in input_files {
         // a path can't be both a file and a directory
-        if seen.iter().any(|o| o.starts_with(&format!("{}/", f.path))) {
-            return Err(format!("hybrid torrent: \"{}\" is both a file and a directory", f.path));
+        if dirs.contains(f.path.as_str()) {
+            return Err(format!(
+                "hybrid torrent: \"{}\" is both a file and a directory",
+                f.path
+            ));
         }
     }
 
@@ -641,4 +648,43 @@ pub fn pirate_face_piece_length(total_bytes: u64) -> usize {
 /// Convenience: read a file from disk (re-exported for callers).
 pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_file(path: &str, bytes: &[u8]) -> HybridFileSource {
+        HybridFileSource {
+            path: path.to_string(),
+            source: FileSource::Bytes(bytes.to_vec()),
+            length: Some(bytes.len()),
+        }
+    }
+
+    #[test]
+    fn hash_hybrid_files_rejects_duplicates_and_file_dir_conflicts() {
+        let dup = vec![mem_file("a/b.bin", b"1"), mem_file("a/b.bin", b"2")];
+        let err = hash_hybrid_files(&dup, 16 * 1024, false).unwrap_err();
+        assert!(err.contains("duplicate path"), "{err}");
+
+        let conflict_fwd = vec![mem_file("dir/sub", b"1"), mem_file("dir/sub/file.bin", b"2")];
+        let err = hash_hybrid_files(&conflict_fwd, 16 * 1024, false).unwrap_err();
+        assert!(err.contains("is both a file and a directory"), "{err}");
+
+        let conflict_rev = vec![mem_file("dir/sub/file.bin", b"2"), mem_file("dir/sub", b"1")];
+        let err = hash_hybrid_files(&conflict_rev, 16 * 1024, false).unwrap_err();
+        assert!(err.contains("is both a file and a directory"), "{err}");
+    }
+
+    #[test]
+    fn hash_hybrid_files_linear_path_validation_scales() {
+        // 5,000 distinct nested files would take tens of millions of O(N^2) prefix allocations
+        // previously; with HashSet<&str> validation it completes well under a second.
+        let files: Vec<HybridFileSource> = (0..5_000)
+            .map(|i| mem_file(&format!("shards/bucket_{}/part_{i:05}.bin", i / 100), b"x"))
+            .collect();
+        let hashed = hash_hybrid_files(&files, 16 * 1024, false).expect("5k files hash cleanly");
+        assert_eq!(hashed.entries.len(), 5_000);
+    }
 }

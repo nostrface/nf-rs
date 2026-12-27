@@ -2,7 +2,8 @@
 //! live event broadcast fanout, and per-IP connection/message rate limits.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,10 +16,10 @@ use axum::routing::any;
 use axum::Router;
 use nf_core::{is_valid_oap_content_id, Event};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Semaphore};
 
 use crate::policy::{
-    matches_filter, MAX_FILTERS_PER_REQ, MAX_PAYLOAD_BYTES, MAX_SUBS_PER_CONN,
+    matches_filter, validate_req_filter, MAX_FILTERS_PER_REQ, MAX_PAYLOAD_BYTES, MAX_SUBS_PER_CONN,
 };
 use crate::sidecars::{HfMetricsReader, LineageReader};
 use crate::store::{IngestOutcome, RelayStore};
@@ -27,6 +28,10 @@ use crate::views::{BuiltViews, EncodedJsonView, ViewsCache};
 const MAX_CONNS_PER_REMOTE_IP: usize = 64;
 const MAX_MSGS_PER_10S_WINDOW: usize = 300;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
+pub const MAX_CONCURRENT_REQS_PER_CONN: usize = 4;
+pub const MAX_GLOBAL_INFLIGHT_REQS: usize = 32;
+
+type InflightReqMap = Arc<Mutex<HashMap<String, (u64, tokio::task::AbortHandle)>>>;
 
 #[derive(Clone)]
 pub struct BroadcastEvent {
@@ -42,6 +47,7 @@ pub struct AppState {
     pub trusted_scrapers: HashSet<String>,
     pub broadcast_tx: broadcast::Sender<BroadcastEvent>,
     pub conns_by_ip: Mutex<HashMap<String, usize>>,
+    pub req_sem: Arc<Semaphore>,
     pub shutting_down: std::sync::atomic::AtomicBool,
     pub bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -434,27 +440,41 @@ fn nip11_response() -> Response {
     out
 }
 
-fn extract_rate_limit_ip(peer_addr: SocketAddr, headers: &HeaderMap) -> Option<String> {
+fn normalize_forwarded_ip(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if let Ok(addr) = trimmed.parse::<IpAddr>() {
+        return Some(addr.to_string());
+    }
+    Some(trimmed.to_string())
+}
+
+/// Extract client IP for per-IP connection and message rate limiting.
+/// When the TCP peer is loopback (`127.0.0.1` / `::1`) and a reverse proxy
+/// header (`CF-Connecting-IP`, `X-Real-IP`, or first IP in `X-Forwarded-For`)
+/// is present, enforce limits against that forwarded client IP. Bare loopback
+/// connections without proxy headers remain uncapped for local tests/sync.
+pub fn extract_rate_limit_ip(peer_addr: SocketAddr, headers: &HeaderMap) -> Option<String> {
     let ip = peer_addr.ip();
     if ip.is_loopback() {
-        // Behind local nginx reverse proxy: enforce per-client IP if forwarded;
-        // direct loopback clients (`relay-sync.mjs` with no forwarded header) are trusted.
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(real_ip.to_string());
+        for hdr in ["cf-connecting-ip", "x-real-ip"] {
+            if let Some(val) = headers
+                .get(hdr)
+                .and_then(|v| v.to_str().ok())
+                .and_then(normalize_forwarded_ip)
+            {
+                return Some(val);
+            }
         }
         if let Some(xff) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.split(',').next())
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
+            .and_then(normalize_forwarded_ip)
         {
-            return Some(xff.to_string());
+            return Some(xff);
         }
         None
     } else {
@@ -518,6 +538,20 @@ impl Drop for IpConnGuard {
     }
 }
 
+struct InflightReqGuard {
+    inflight: InflightReqMap,
+}
+
+impl Drop for InflightReqGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inflight.lock() {
+            for (_, (_, handle)) in guard.drain() {
+                handle.abort();
+            }
+        }
+    }
+}
+
 async fn run_ws_connection(socket: WebSocket, state: Arc<AppState>, rate_ip: Option<String>) {
     let _ip_guard = IpConnGuard {
         state: state.clone(),
@@ -528,6 +562,12 @@ async fn run_ws_connection(socket: WebSocket, state: Arc<AppState>, rate_ip: Opt
     let mut bcast_rx = state.broadcast_tx.subscribe();
     let subs: Arc<Mutex<HashMap<String, Vec<serde_json::Map<String, Value>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let inflight_reqs: InflightReqMap = Arc::new(Mutex::new(HashMap::new()));
+    let _inflight_guard = InflightReqGuard {
+        inflight: inflight_reqs.clone(),
+    };
+    let conn_req_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REQS_PER_CONN));
+    let req_gen = AtomicU64::new(0);
 
     let mut socket = socket;
     let mut window_start = Instant::now();
@@ -590,7 +630,16 @@ async fn run_ws_connection(socket: WebSocket, state: Arc<AppState>, rate_ip: Opt
                                 continue;
                             }
                         }
-                        handle_nip01_text(&text, &state, &subs, &out_tx).await;
+                        handle_nip01_text(
+                            &text,
+                            &state,
+                            &subs,
+                            &inflight_reqs,
+                            &conn_req_sem,
+                            &req_gen,
+                            &out_tx,
+                        )
+                        .await;
                     }
                     Message::Ping(p) => {
                         if socket.send(Message::Pong(p)).await.is_err() {
@@ -609,6 +658,9 @@ async fn handle_nip01_text(
     text: &str,
     state: &Arc<AppState>,
     subs: &Arc<Mutex<HashMap<String, Vec<serde_json::Map<String, Value>>>>>,
+    inflight_reqs: &InflightReqMap,
+    conn_req_sem: &Arc<Semaphore>,
+    req_gen: &AtomicU64,
     out_tx: &mpsc::Sender<String>,
 ) {
     let Ok(parsed) = serde_json::from_str::<Value>(text) else {
@@ -728,6 +780,11 @@ async fn handle_nip01_text(
                         .await;
                     return;
                 };
+                if let Err(reason) = validate_req_filter(obj) {
+                    let msg = serde_json::to_string(&json!(["NOTICE", reason])).unwrap();
+                    let _ = out_tx.send(msg).await;
+                    return;
+                }
                 filters.push(obj.clone());
             }
 
@@ -749,15 +806,61 @@ async fn handle_nip01_text(
                 return;
             }
 
+            // Abort any previous in-flight REQ query for this same `sub_id` before starting a new one.
+            if let Some((_, prev_handle)) = inflight_reqs.lock().unwrap().remove(sub_id) {
+                prev_handle.abort();
+            }
+
+            // Enforce per-connection and global concurrency limits on in-flight REQ queries.
+            let Ok(conn_permit) = conn_req_sem.clone().try_acquire_owned() else {
+                let _ = out_tx
+                    .send(r#"["NOTICE","rate-limited: too many concurrent queries"]"#.into())
+                    .await;
+                return;
+            };
+            let Ok(global_permit) = state.req_sem.clone().try_acquire_owned() else {
+                let _ = out_tx
+                    .send(r#"["NOTICE","rate-limited: too many concurrent queries"]"#.into())
+                    .await;
+                return;
+            };
+
+            let gen_id = req_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let st = state.clone();
             let sub_id_owned = sub_id.to_string();
+            let sub_id_cleanup = sub_id_owned.clone();
+            let inflight_cleanup = inflight_reqs.clone();
             let tx = out_tx.clone();
             let jh = tokio::spawn(async move {
-                if st.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                struct Cleanup {
+                    map: InflightReqMap,
+                    sub_id: String,
+                    gen_id: u64,
+                }
+                impl Drop for Cleanup {
+                    fn drop(&mut self) {
+                        if let Ok(mut guard) = self.map.lock() {
+                            if guard.get(&self.sub_id).map(|(g, _)| *g) == Some(self.gen_id) {
+                                guard.remove(&self.sub_id);
+                            }
+                        }
+                    }
+                }
+                let _cleanup = Cleanup {
+                    map: inflight_cleanup,
+                    sub_id: sub_id_cleanup,
+                    gen_id,
+                };
+
+                if st.shutting_down.load(Ordering::Acquire) {
                     return;
                 }
                 let st_q = st.clone();
+                // Hold both semaphore permits inside `spawn_blocking` so global & per-connection
+                // SQLite blocking query concurrency remains strictly bounded even if this task is aborted.
                 let matched = tokio::task::spawn_blocking(move || {
+                    let _conn_p = conn_permit;
+                    let _global_p = global_permit;
                     st_q.store.query_req_filters(&filters, &st_q.trusted_scrapers)
                 })
                 .await
@@ -773,11 +876,18 @@ async fn handle_nip01_text(
                 }
                 let _ = tx.send(format!("[\"EOSE\",{sid_json}]")).await;
             });
+            inflight_reqs
+                .lock()
+                .unwrap()
+                .insert(sub_id.to_string(), (gen_id, jh.abort_handle()));
             state.track_bg_task(jh);
         }
         "CLOSE" => {
             if let Some(sub_id) = arr.get(1).and_then(|v| v.as_str()) {
                 subs.lock().unwrap().remove(sub_id);
+                if let Some((_, prev_handle)) = inflight_reqs.lock().unwrap().remove(sub_id) {
+                    prev_handle.abort();
+                }
             }
         }
         _ => {}

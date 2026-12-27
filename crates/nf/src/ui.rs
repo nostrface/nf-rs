@@ -848,17 +848,8 @@ impl UiState {
     pub fn save_secret_key(&self, secret: &[u8; 32]) -> Result<String, String> {
         let nsec = crate::bech32::encode_nsec(secret);
         let path = self.nkey_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create config dir: {e}"))?;
-        }
-        std::fs::write(&path, format!("{nsec}\n"))
+        crate::util::write_secret_file(&path, &format!("{nsec}\n"))
             .map_err(|e| format!("Failed to write nKey: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
         Ok(nsec)
     }
 

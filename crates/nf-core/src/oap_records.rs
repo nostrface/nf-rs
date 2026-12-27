@@ -58,7 +58,7 @@ pub fn create_oap_archive_events(
     input: &OapArchive<'_>,
     sk: &[u8; 32],
 ) -> Result<OapRecords, String> {
-    k256::schnorr::SigningKey::from_bytes(sk).map_err(|_| "invalid signing key")?;
+    k256::schnorr::SigningKey::from_bytes(sk.into()).map_err(|_| "invalid signing key")?;
     let pubkey = pubkey_from_secret(sk);
     let cid = compute_oap_tree_sha256(input.files).ok_or("incomplete OAP tree")?;
     let created = input.created_at;

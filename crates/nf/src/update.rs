@@ -141,7 +141,10 @@ fn write_cache(path: &Path, cache: &CacheFile) {
 }
 
 fn configured_proxy_url() -> Option<String> {
-    for k in ["NF_NOSTR_PROXY", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"] {
+    if let Some(p) = nf_core::relay::effective_nostr_proxy() {
+        return Some(p);
+    }
+    for k in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"] {
         if let Ok(v) = std::env::var(k) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -239,10 +242,7 @@ pub fn check_passive(current_version: &str, flavor: &str) {
             return;
         }
     }
-    if std::env::var("NF_NOSTR_PROXY")
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-    {
+    if nf_core::relay::effective_nostr_proxy().is_some() {
         return;
     }
 
@@ -416,14 +416,11 @@ pub fn upgrade(opts: UpgradeOptions) -> Result<serde_json::Value, String> {
     let expected_hash = parse_checksum_for(&sums_text, &asset)
         .ok_or_else(|| format!("asset {asset:?} not listed in SHA256SUMS"))?;
 
-    // 2. Download archive to a temp dir next to exec_path while verifying SHA-256
+    // 2. Download archive to an unpredictable private temp dir next to exec_path while verifying SHA-256
     let parent_dir = exec_path
         .parent()
         .ok_or_else(|| format!("invalid executable path: {}", exec_path.display()))?;
-    let work_dir = parent_dir.join(format!(".nf-upgrade-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work_dir);
-    std::fs::create_dir_all(&work_dir)
-        .map_err(|e| format!("create temp dir in {}: {e}", parent_dir.display()))?;
+    let work_dir = create_upgrade_work_dir(parent_dir)?;
 
     let result = (|| -> Result<String, String> {
         let archive_path = work_dir.join(&asset);
@@ -552,9 +549,52 @@ fn replace_executable_with_rollback(
     }
 }
 
+fn create_upgrade_work_dir(parent_dir: &Path) -> Result<PathBuf, String> {
+    for _ in 0..8 {
+        let mut rand_bytes = [0u8; 16];
+        nf_core::event::fill_random_bytes(&mut rand_bytes)?;
+        let candidate = parent_dir.join(format!(".nf-upgrade-{}", hex::encode(rand_bytes)));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp dir in {}: {e}", parent_dir.display())),
+        }
+    }
+    Err(format!(
+        "create temp dir in {}: exceeded collision retries",
+        parent_dir.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_work_dir_is_random_and_private() {
+        let dir = std::env::temp_dir().join(format!("nf-upgrade-workdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let d1 = create_upgrade_work_dir(&dir).unwrap();
+        let d2 = create_upgrade_work_dir(&dir).unwrap();
+        assert_ne!(d1, d2, "temp upgrade dirs must have random unpredictable suffixes");
+        assert!(d1.file_name().unwrap().to_string_lossy().starts_with(".nf-upgrade-"));
+        assert!(d1.file_name().unwrap().to_string_lossy().len() > ".nf-upgrade-".len() + 16);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&d1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "upgrade temp dir must be 0o700");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn windows_backup_replace_rolls_back_on_rename_failure() {

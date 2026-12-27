@@ -999,11 +999,77 @@ fn status_reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
         416 => "Range Not Satisfiable",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         504 => "Gateway Timeout",
         _ => "OK",
+    }
+}
+
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADERS: usize = 64;
+const MAX_BUFFERED_UPSTREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reject request targets that could cause authority confusion / SSRF when
+/// concatenated with `upstream_base` (e.g. `@evil.com/x`, `//evil.com/x`,
+/// `http://evil.com/x`, or control characters).
+pub fn is_safe_proxy_request_target(raw_url: &str) -> bool {
+    if raw_url.is_empty()
+        || !raw_url.starts_with('/')
+        || raw_url.starts_with("//")
+        || raw_url.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let path_part = raw_url.split(['?', '#']).next().unwrap_or("");
+    if path_part.contains('@') || path_part.contains('\\') {
+        return false;
+    }
+    true
+}
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<BoundedLine> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return if buf.is_empty() {
+                Ok(BoundedLine::Eof)
+            } else {
+                Ok(BoundedLine::Line(
+                    String::from_utf8_lossy(&buf).into_owned(),
+                ))
+            };
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                reader.consume(take);
+                return Ok(BoundedLine::TooLong);
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+        let avail_len = avail.len();
+        if buf.len() + avail_len > max_bytes {
+            reader.consume(avail_len);
+            return Ok(BoundedLine::TooLong);
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(avail_len);
     }
 }
 
@@ -1038,6 +1104,14 @@ fn proxy_upstream(
             stream,
             404,
             &json!({"error": "Repository not found on NostrFace relays (upstream fallback disabled)"}),
+            method == "HEAD",
+        );
+    }
+    if !is_safe_proxy_request_target(raw_url) {
+        return write_json_response(
+            stream,
+            400,
+            &json!({"error": "Invalid request target"}),
             method == "HEAD",
         );
     }
@@ -1134,7 +1208,26 @@ fn proxy_upstream(
         stream.flush()
     } else {
         let mut body = Vec::new();
-        let _ = up.body_mut().as_reader().read_to_end(&mut body);
+        let mut limited = up
+            .body_mut()
+            .as_reader()
+            .take((MAX_BUFFERED_UPSTREAM_BODY_BYTES + 1) as u64);
+        if let Err(e) = limited.read_to_end(&mut body) {
+            return write_json_response(
+                stream,
+                502,
+                &json!({"error": "UpstreamReadError", "message": e.to_string()}),
+                false,
+            );
+        }
+        if body.len() > MAX_BUFFERED_UPSTREAM_BODY_BYTES {
+            return write_json_response(
+                stream,
+                502,
+                &json!({"error": "UpstreamBodyTooLarge", "message": "upstream response without content-length exceeded 16 MiB limit"}),
+                false,
+            );
+        }
         write!(stream, "HTTP/1.1 {status} {reason}\r\n")?;
         for (k, v) in &resp_hdrs {
             write!(stream, "{k}: {v}\r\n")?;
@@ -1154,10 +1247,18 @@ fn handle_http_connection(mut stream: TcpStream, state: &ProxyState) -> std::io:
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES)? {
+        BoundedLine::Eof => return Ok(()),
+        BoundedLine::TooLong => {
+            return write_json_response(
+                &mut stream,
+                414,
+                &json!({"error": "Request line exceeds 8 KiB limit"}),
+                false,
+            );
+        }
+        BoundedLine::Line(l) => l,
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return write_json_response(&mut stream, 400, &json!({"error": "Malformed request"}), false);
@@ -1166,11 +1267,31 @@ fn handle_http_connection(mut stream: TcpStream, state: &ProxyState) -> std::io:
     let raw_url = parts[1].to_string();
 
     let mut headers: HashMap<String, String> = HashMap::new();
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                return write_json_response(
+                    &mut stream,
+                    431,
+                    &json!({"error": "Header line exceeds 8 KiB limit"}),
+                    method == "HEAD",
+                );
+            }
+            BoundedLine::Line(l) => l,
+        };
+        if line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return write_json_response(
+                &mut stream,
+                431,
+                &json!({"error": "Too many request headers (max 64)"}),
+                method == "HEAD",
+            );
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
@@ -1178,6 +1299,14 @@ fn handle_http_connection(mut stream: TcpStream, state: &ProxyState) -> std::io:
     }
 
     let head_only = method == "HEAD";
+    if !is_safe_proxy_request_target(&raw_url) {
+        return write_json_response(
+            &mut stream,
+            400,
+            &json!({"error": "Invalid request target"}),
+            head_only,
+        );
+    }
     if is_loopback_bind(&state.opts.host)
         && (!is_allowed_host_header(headers.get("host").map(|s| s.as_str()))
             || !is_allowed_origin(&headers))

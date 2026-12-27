@@ -166,6 +166,7 @@ impl MiniHttpServer {
     }
 
     fn base_url(&self) -> String {
+        std::env::set_var("NF_ALLOW_LOOPBACK_WEBSEEDS", "1");
         format!("http://127.0.0.1:{}", self.port)
     }
 }

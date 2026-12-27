@@ -56,7 +56,7 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
     if let Some(np) = flag(&args, "nostr-proxy") {
         let trimmed = np.trim();
         if !trimmed.is_empty() {
-            std::env::set_var("NF_NOSTR_PROXY", trimmed);
+            nf_core::relay::set_nostr_proxy_override(Some(trimmed));
         }
     }
 

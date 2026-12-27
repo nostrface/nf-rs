@@ -1040,6 +1040,211 @@ pub fn is_hf_host(url: &str) -> bool {
     host == "huggingface.co" || host == "hf.co"
 }
 
+fn is_blocked_webseed_ipv4(ip: std::net::Ipv4Addr, allow_loopback: bool) -> bool {
+    if ip.is_loopback() {
+        return !allow_loopback;
+    }
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+}
+
+fn is_blocked_webseed_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_blocked_webseed_ipv4(v4, allow_loopback),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_webseed_ipv4(mapped, allow_loopback);
+            }
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+        }
+    }
+}
+
+/// Validate a WebSeed URL before making an outbound HTTP request (SSRF guard).
+/// Allows only `http://` or `https://` with no embedded userinfo (`@`), and
+/// blocks `localhost`, `.local`, `.internal`, and loopback/private/link-local/
+/// unspecified IP literals (as well as DNS resolutions to those ranges when no
+/// proxy is configured). Loopback is permitted only when
+/// `NF_ALLOW_LOOPBACK_WEBSEEDS=1` is explicitly set (used by offline tests).
+pub fn validate_webseed_url(url: &str) -> Result<(), String> {
+    let allow_loopback = std::env::var("NF_ALLOW_LOOPBACK_WEBSEEDS").as_deref() == Ok("1");
+    validate_webseed_url_with_loopback(url, allow_loopback)
+}
+
+pub fn validate_webseed_url_with_loopback(url: &str, allow_loopback: bool) -> Result<(), String> {
+    let (default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return Err(format!("webseed SSRF guard: unsupported URL scheme in {url}"));
+    };
+
+    if rest.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(format!("webseed SSRF guard: invalid control/whitespace in {url}"));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("webseed SSRF guard: empty host in {url}"));
+    }
+    if authority.contains('@') {
+        return Err(format!("webseed SSRF guard: userinfo not allowed in {url}"));
+    }
+
+    let (raw_host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = after_bracket.split_once(']') else {
+            return Err(format!("webseed SSRF guard: malformed IPv6 host in {url}"));
+        };
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| format!("webseed SSRF guard: invalid port in {url}"))?
+        } else {
+            return Err(format!("webseed SSRF guard: malformed authority in {url}"));
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("webseed SSRF guard: invalid port in {url}"))?;
+        (h, port)
+    } else {
+        (authority, default_port)
+    };
+
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(format!("webseed SSRF guard: empty host in {url}"));
+    }
+
+    if host == "localhost" || host.ends_with(".localhost") {
+        if !allow_loopback {
+            return Err(format!("webseed SSRF guard: loopback host blocked ({host})"));
+        }
+        return Ok(());
+    }
+    if host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "metadata"
+        || host == "metadata.google.internal"
+    {
+        return Err(format!("webseed SSRF guard: private/internal host blocked ({host})"));
+    }
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_blocked_webseed_ip(ip, allow_loopback) {
+            return Err(format!("webseed SSRF guard: blocked IP address {ip}"));
+        }
+        return Ok(());
+    }
+
+    // Reject obfuscated numeric IPv4 forms (decimal `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`)
+    let looks_numeric_ipv4 = host
+        .split('.')
+        .all(|seg| !seg.is_empty() && (seg.starts_with("0x") || seg.chars().all(|c| c.is_ascii_digit())));
+    if looks_numeric_ipv4 {
+        return Err(format!("webseed SSRF guard: ambiguous numeric host blocked ({host})"));
+    }
+
+    // When not routing through a proxy, check DNS resolutions against blocked ranges.
+    if active_http_proxy().is_none() {
+        use std::net::ToSocketAddrs;
+        if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+            for addr in addrs {
+                if is_blocked_webseed_ip(addr.ip(), allow_loopback) {
+                    return Err(format!(
+                        "webseed SSRF guard: host {host} resolved to blocked IP {}",
+                        addr.ip()
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_redirect_url(current: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Ok(loc.to_string());
+    }
+    let (scheme, rest) = current
+        .split_once("://")
+        .ok_or_else(|| format!("invalid base url {current}"))?;
+    if loc.starts_with("//") {
+        return Ok(format!("{scheme}:{loc}"));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if loc.starts_with('/') {
+        Ok(format!("{scheme}://{authority}{loc}"))
+    } else {
+        let base_path = rest.split(['?', '#']).next().unwrap_or("");
+        let dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        Ok(format!("{scheme}://{dir}{loc}"))
+    }
+}
+
+/// Perform an SSRF-validated HTTP GET (following up to 5 validated redirects and
+/// forwarding `HF_TOKEN` only to strict HTTPS Hugging Face hosts).
+pub fn webseed_get_validated(
+    agent: &ureq::Agent,
+    url: &str,
+    range: Option<&str>,
+    accept_identity: bool,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    const MAX_REDIRECTS: usize = 5;
+    let mut current = url.to_string();
+    for hop in 0..=MAX_REDIRECTS {
+        validate_webseed_url(&current)?;
+        let mut req = agent
+            .get(&current)
+            .header("Accept", "*/*")
+            .header("User-Agent", crate::update::USER_AGENT);
+        if accept_identity {
+            req = req.header("Accept-Encoding", "identity");
+        }
+        if let Some(r) = range {
+            req = req.header("Range", r);
+        }
+        if is_hf_host(&current) {
+            if let Some(tok) = hf_token_from_env() {
+                req = req.header("Authorization", &format!("Bearer {tok}"));
+            }
+        }
+        let resp = req.call().map_err(|e| format!("http GET {current}: {e}"))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                return Err(format!("too many redirects for {url}"));
+            }
+            let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                return Ok(resp);
+            };
+            current = resolve_redirect_url(&current, loc)?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(format!("too many redirects for {url}"))
+}
+
 fn hf_token_from_env() -> Option<String> {
     std::env::var("HF_TOKEN")
         .ok()
@@ -1135,7 +1340,13 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
 }
 
 fn active_http_proxy() -> Option<ureq::Proxy> {
-    for k in ["NF_NOSTR_PROXY", "ALL_PROXY", "all_proxy"] {
+    if let Some(v) = nf_core::relay::effective_nostr_proxy() {
+        let norm = v.replace("socks5h://", "socks5://");
+        if let Ok(p) = ureq::Proxy::new(&norm) {
+            return Some(p);
+        }
+    }
+    for k in ["ALL_PROXY", "all_proxy"] {
         if let Ok(v) = std::env::var(k) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -1152,6 +1363,7 @@ fn active_http_proxy() -> Option<ureq::Proxy> {
 fn build_webseed_agent() -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_per_call(Some(Duration::from_secs(180)));
@@ -1166,6 +1378,7 @@ fn build_webseed_agent() -> ureq::Agent {
 fn build_streaming_agent() -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)));
     if let Some(p) = active_http_proxy() {
@@ -1198,18 +1411,7 @@ fn probe_range_total(agent: &ureq::Agent, url: &str) -> Option<u64> {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(500 * attempt as u64));
         }
-        let mut req = agent
-            .get(url)
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity")
-            .header("User-Agent", crate::update::USER_AGENT)
-            .header("Range", "bytes=0-0");
-        if is_hf_host(url) {
-            if let Some(tok) = hf_token_from_env() {
-                req = req.header("Authorization", &format!("Bearer {tok}"));
-            }
-        }
-        match req.call() {
+        match webseed_get_validated(agent, url, Some("bytes=0-0"), true) {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 if status == 206 {
@@ -1357,7 +1559,6 @@ fn download_file_http_parallel(
     let bitmap_state = Arc::new(Mutex::new(bitmap));
     let last_log = Arc::new(Mutex::new(Instant::now()));
     let pending = Arc::new(pending);
-    let hf_tok = if is_hf_host(url) { hf_token_from_env() } else { None };
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -1372,7 +1573,6 @@ fn download_file_http_parallel(
             let last_log = last_log.clone();
             let chunks_path = chunks_path.clone();
             let file_label = file_label.clone();
-            let hf_tok = hf_tok.clone();
             scope.spawn(move || {
                 loop {
                     if aborted.load(Ordering::Relaxed) {
@@ -1393,16 +1593,8 @@ fn download_file_http_parallel(
                         if aborted.load(Ordering::Relaxed) {
                             return;
                         }
-                        let mut req = agent
-                            .get(url)
-                            .header("Accept", "*/*")
-                            .header("Accept-Encoding", "identity")
-                            .header("User-Agent", crate::update::USER_AGENT)
-                            .header("Range", &format!("bytes={start}-{end}"));
-                        if let Some(ref tok) = hf_tok {
-                            req = req.header("Authorization", &format!("Bearer {tok}"));
-                        }
-                        match req.call() {
+                        let range_hdr = format!("bytes={start}-{end}");
+                        match webseed_get_validated(&agent, url, Some(&range_hdr), true) {
                             Ok(mut resp) => {
                                 let st = resp.status().as_u16();
                                 if st != 206 && !(st == 200 && start == 0 && want_len as u64 == total_size) {
@@ -1562,6 +1754,8 @@ pub fn download_file_http_sized(
 ) -> Result<HttpFileOutcome, String> {
     use sha2::{Digest, Sha256};
 
+    validate_webseed_url(url)?;
+
     let mut part_os = dest.as_os_str().to_os_string();
     part_os.push(".part");
     let part = PathBuf::from(part_os);
@@ -1619,24 +1813,15 @@ pub fn download_file_http_sized(
     }
 
     let make_req = |offset: u64| {
-        let mut r = stream_agent
-            .get(url)
-            .header("Accept", "*/*")
-            .header("User-Agent", crate::update::USER_AGENT);
-        if offset > 0 {
-            r = r.header("Range", &format!("bytes={offset}-"));
-        }
-        if is_hf_host(url) {
-            if let Some(tok) = hf_token_from_env() {
-                r = r.header("Authorization", &format!("Bearer {tok}"));
-            }
-        }
-        r
+        let range = if offset > 0 {
+            Some(format!("bytes={offset}-"))
+        } else {
+            None
+        };
+        webseed_get_validated(&stream_agent, url, range.as_deref(), false)
     };
 
-    let mut resp = make_req(existing_len)
-        .call()
-        .map_err(|e| format!("http GET {url}: {e}"))?;
+    let mut resp = make_req(existing_len)?;
     let mut status = resp.status().as_u16();
     if existing_len > 0 && status == 416 {
         if let Ok(actual) = nf_core::verify::sha256_file(&part.to_string_lossy()) {
@@ -1653,7 +1838,7 @@ pub fn download_file_http_sized(
         }
         let _ = std::fs::remove_file(&part);
         existing_len = 0;
-        resp = make_req(0).call().map_err(|e| format!("http GET {url}: {e}"))?;
+        resp = make_req(0)?;
         status = resp.status().as_u16();
     }
     if status != 200 && status != 206 {

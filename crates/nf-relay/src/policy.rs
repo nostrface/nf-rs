@@ -15,6 +15,8 @@ pub const MAX_EVENT_BYTES: usize = 512 * 1024;
 pub const MAX_MANIFEST_EVENT_BYTES: usize = MAX_PAYLOAD_BYTES - 4096;
 pub const MAX_FUTURE_SKEW_SEC: i64 = 600;
 pub const MAX_FILTERS_PER_REQ: usize = 10;
+pub const MAX_FILTER_ARRAY_LEN: usize = 256;
+pub const MAX_KEYS_PER_FILTER: usize = 32;
 pub const MAX_SUBS_PER_CONN: usize = 20;
 pub const MAX_REQ_LIMIT: usize = 10_000;
 pub const DELETION_KIND: u32 = 5;
@@ -474,6 +476,27 @@ pub fn validate_stored_event_structure(
         return Err(
             "restricted: kind-1059 gift-wrap must be <=8KB NIP-59 addressed to a NostrFace participant",
         );
+    }
+    Ok(())
+}
+
+/// Validate a single NIP-01 `REQ` filter object against DoS bounds:
+/// - at most `MAX_KEYS_PER_FILTER` (32) keys per filter
+/// - every filter array (`ids`, `authors`, `kinds`, `#<tag>`) has at most
+///   `MAX_FILTER_ARRAY_LEN` (256) items so a hostile REQ cannot blow SQLite
+///   variable limits or exhaust memory.
+pub fn validate_req_filter(filter: &serde_json::Map<String, Value>) -> Result<(), &'static str> {
+    if filter.len() > MAX_KEYS_PER_FILTER {
+        return Err("invalid: filter has too many keys");
+    }
+    for (k, v) in filter {
+        if let Some(arr) = v.as_array() {
+            if arr.len() > MAX_FILTER_ARRAY_LEN {
+                return Err("invalid: filter array exceeds maximum length (256)");
+            }
+        } else if k.starts_with('#') || matches!(k.as_str(), "ids" | "authors" | "kinds") {
+            return Err("invalid: filter list field must be an array");
+        }
     }
     Ok(())
 }

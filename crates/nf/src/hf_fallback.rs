@@ -629,36 +629,20 @@ pub fn download_and_verify_hf_non_lfs_file(
         .collect();
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .build();
     let agent = ureq::Agent::new_with_config(config);
-    let hf_tok = std::env::var("HF_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("HUGGING_FACE_HUB_TOKEN")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
 
     let mut last_error: Option<String> = None;
     let mut last_tampered: Option<(String, u64)> = None;
 
     for url in candidates {
-        let mut req = agent
-            .get(&url)
-            .header("Accept", "*/*")
-            .header("User-Agent", crate::update::USER_AGENT);
-        if crate::download::is_hf_host(&url) {
-            if let Some(ref tok) = hf_tok {
-                req = req.header("Authorization", &format!("Bearer {tok}"));
-            }
-        }
-        let mut resp = match req.call() {
+        let mut resp = match crate::download::webseed_get_validated(&agent, &url, None, false) {
             Ok(r) => r,
             Err(e) => {
-                last_error = Some(format!("http GET {url}: {e}"));
+                last_error = Some(e);
                 continue;
             }
         };

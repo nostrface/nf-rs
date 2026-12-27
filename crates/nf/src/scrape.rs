@@ -7,7 +7,6 @@ use std::io::Write;
 
 use serde_json::{json, Value};
 
-use crate::bech32::decode_secret_key;
 use crate::cli::Res;
 use crate::relay::{query_model_events, RelayTransport};
 use crate::util::write_json_pretty;
@@ -104,60 +103,20 @@ pub fn run_scrape(
             None => "no kind-2003 events found".to_string().into(),
         });
     }
-    // scrape.ts:91-116 — --publish signs kind-2005 swarm-health events
-    // (healthEventsFromReports, relay/scrape.ts:429-451) and publishes them;
-    // tracker scraping is deferred in this offline build, so swarm counts fall
-    // back to the event tags.
-    let mut publish: Option<Value> = None;
+    // Fail closed on `--publish`: live BitTorrent tracker scraping is not yet
+    // implemented in `nf-rs`, so we must NEVER sign untrusted `kind:2003`
+    // self-reported `seeders` tags as `kind:2005` `source=tracker-scrape`
+    // telemetry.
     if input.publish {
-        let nsec = input.nsec.clone().ok_or_else(|| {
-            "scrape: --publish requires --nsec nsec1... or NF_NSEC env".to_string()
-        })?;
-        let secret = decode_secret_key(&nsec).map_err(|e| format!("scrape: {e}"))?;
-        let mut ids: Vec<String> = Vec::new();
-        let mut accepted = 0u64;
-        let mut rejected: Vec<String> = Vec::new();
-        for m in &models {
-            let health_input = nf_core::health::SwarmHealthInput {
-                info_hash_hex: m.info_hash_hex.clone(),
-                info_hash_v2_hex: m.info_hash_v2.clone(),
-                model_id: Some(m.model_id.clone()),
-                seeders: tag_value(m, "seeders").unwrap_or(0),
-                leechers: tag_value(m, "leechers").unwrap_or(0),
-                completed: 0,
-                trackers: m.trackers.clone(),
-                created_at: None,
-                content: None,
-            };
-            let ev = match nf_core::health::create_swarm_health_event(&health_input, &secret) {
-                Ok(e) => e,
-                Err(_) => continue, // skipped (invalid infohash etc.)
-            };
-            let id = ev.id.clone();
-            match transport.publish(&input.relays, 30_000, &ev) {
-                Ok(res) if res.accepted => accepted += 1,
-                _ => rejected.push(id.clone()),
-            }
-            ids.push(id);
+        if input.nsec.is_none() {
+            return Err("scrape: --publish requires --nsec nsec1... or NF_NSEC env".into());
         }
-        let mut p = json!({
-            "events": ids.len(),
-            "accepted": accepted,
-            "skipped": models.len() - ids.len(),
-            "ids": ids,
-        });
-        if !rejected.is_empty() {
-            p.as_object_mut().unwrap().insert("rejected".into(), json!(rejected));
-        }
-        publish = Some(p);
+        return Err(
+            "scrape: --publish refused — live BitTorrent tracker scraping is not implemented in this build; refusing to sign unverified kind-2003 seeders tags as kind-2005 tracker-scrape telemetry"
+                .into(),
+        );
     }
-    let mut out_json = json!({"ok": true, "count": results.len(), "results": results});
-    if let Some(p) = publish {
-        out_json
-            .as_object_mut()
-            .unwrap()
-            .insert("publish".into(), p);
-    }
+    let out_json = json!({"ok": true, "count": results.len(), "results": results});
     write_json_pretty(out, &out_json);
     Ok(0)
 }

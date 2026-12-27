@@ -199,3 +199,253 @@ fn audit_wave2_base_model_safetensors_and_safe_join() {
     let shape_mismatch = mk_st(r#"{"a":{"dtype":"F32","shape":[4],"data_offsets":[0,8]}}"#);
     assert!(nf_core::patch::parse_safetensors_header(&shape_mismatch).is_err());
 }
+
+#[test]
+fn p1_1_seed_enforces_author_allowlist_and_official_pubkey_precedence() {
+    let trusted_sk = [0x11u8; 32];
+    let attacker_sk = [0x99u8; 32];
+
+    let mut trusted_ev = make_event(&trusted_sk, "acme/seeded", &"11".repeat(20), vec![]);
+    trusted_ev.event.created_at = 1_700_000_100;
+
+    let mut attacker_ev = make_event(&attacker_sk, "acme/seeded", &"22".repeat(20), vec![]);
+    attacker_ev.event.created_at = 1_700_000_999; // newer than trusted!
+
+    // 1. Explicit --author (hex) rejects attacker's newer event
+    let picked = nf::seed::select_seed_event(
+        vec![attacker_ev.clone(), trusted_ev.clone()],
+        "acme/seeded",
+        false,
+        None,
+        &[trusted_ev.event.pubkey.clone()],
+    )
+    .expect("trusted event must be selected");
+    assert_eq!(picked.info_hash_hex, "11".repeat(20));
+
+    // 2. Explicit --author (npub) rejects attacker's newer event
+    let trusted_npub = nf::bech32::encode_npub(&trusted_ev.event.pubkey).unwrap();
+    let picked_npub = nf::seed::select_seed_event(
+        vec![attacker_ev.clone(), trusted_ev.clone()],
+        "acme/seeded",
+        false,
+        None,
+        &[trusted_npub],
+    )
+    .expect("npub author must match");
+    assert_eq!(picked_npub.info_hash_hex, "11".repeat(20));
+
+    // 3. Invalid --author fails closed (returns None instead of falling back to untrusted)
+    let picked_invalid = nf::seed::select_seed_event(
+        vec![attacker_ev.clone()],
+        "acme/seeded",
+        false,
+        None,
+        &["not-a-valid-pubkey".to_string()],
+    );
+    assert!(
+        picked_invalid.is_none(),
+        "invalid --author allowlist must fail closed"
+    );
+
+    // 4. Without --author, OFFICIAL_NOSTRFACE_PUBKEY beats a newer stranger event
+    let mut official_ev = trusted_ev.clone();
+    official_ev.event.pubkey = nf::download::OFFICIAL_NOSTRFACE_PUBKEY.to_string();
+    official_ev.event.created_at = 1_700_000_050;
+    let picked_official = nf::seed::select_seed_event(
+        vec![attacker_ev, official_ev],
+        "acme/seeded",
+        false,
+        None,
+        &[],
+    )
+    .expect("official pubkey event must win");
+    assert_eq!(picked_official.info_hash_hex, "11".repeat(20));
+}
+
+#[test]
+fn p2_4_hf_proxy_blocks_at_ssrf_and_bounds_request_headers() {
+    assert!(nf::hf_proxy::is_safe_proxy_request_target("/health"));
+    assert!(nf::hf_proxy::is_safe_proxy_request_target(
+        "/api/models/org/repo?foo=bar@baz"
+    ));
+    assert!(!nf::hf_proxy::is_safe_proxy_request_target("@evil.com/x"));
+    assert!(!nf::hf_proxy::is_safe_proxy_request_target("/@evil.com/x"));
+    assert!(!nf::hf_proxy::is_safe_proxy_request_target("//evil.com/x"));
+    assert!(!nf::hf_proxy::is_safe_proxy_request_target(
+        "http://evil.com/x"
+    ));
+    assert!(!nf::hf_proxy::is_safe_proxy_request_target(
+        "/org/repo@evil.com/resolve/main/a.gguf"
+    ));
+
+    let tmp = std::env::temp_dir().join(format!("nf-rs-sec-ssrf-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let handle = nf::hf_proxy::start_hf_proxy_server(
+        nf::hf_proxy::HfProxyOptions {
+            port: 0,
+            host: "127.0.0.1".into(),
+            relays: vec![],
+            cache_dir: Some(tmp.clone()),
+            p2p: false,
+            upstream_fallback: true,
+            upstream_base: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        },
+        Arc::new(|| Ok(vec![])),
+    )
+    .expect("start proxy");
+
+    let send_raw = |raw_req: &str| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", handle.port)).unwrap();
+        let _ = s.write_all(raw_req.as_bytes());
+        let _ = s.flush();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    for bad_target in ["@evil.com/x", "/@evil.com/x", "//evil.com/x", "http://evil.com/x"] {
+        let req = format!(
+            "GET {bad_target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            handle.port
+        );
+        let resp = send_raw(&req);
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "expected 400 for bad target {bad_target:?}, got: {resp}"
+        );
+    }
+
+    // Oversized request line (> 8 KiB) rejected with 414
+    let long_req = format!(
+        "GET /{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        "a".repeat(9000),
+        handle.port
+    );
+    let resp_long = send_raw(&long_req);
+    assert!(
+        resp_long.starts_with("HTTP/1.1 414"),
+        "expected 414 for oversized request line, got: {resp_long}"
+    );
+
+    // Too many headers (> 64) rejected with 431
+    let mut many_hdrs = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n", handle.port);
+    for i in 0..70 {
+        many_hdrs.push_str(&format!("X-H-{i}: v\r\n"));
+    }
+    many_hdrs.push_str("Connection: close\r\n\r\n");
+    let resp_hdrs = send_raw(&many_hdrs);
+    assert!(
+        resp_hdrs.starts_with("HTTP/1.1 431"),
+        "expected 431 for >64 headers, got: {resp_hdrs}"
+    );
+
+    handle.close();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p2_5_webseed_ssrf_guard_blocks_internal_and_non_http_urls() {
+    let blocked = [
+        "file:///etc/passwd",
+        "ftp://example.com/model.gguf",
+        "https://user:pass@huggingface.co/model.gguf",
+        "http://localhost:8080/model.gguf",
+        "http://sub.localhost/model.gguf",
+        "http://printer.local/model.gguf",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://127.0.0.1:8080/model.gguf",
+        "http://127.1.2.3/model.gguf",
+        "http://10.0.0.1/model.gguf",
+        "http://172.16.0.1/model.gguf",
+        "http://192.168.1.1/model.gguf",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://0.0.0.0/model.gguf",
+        "http://[::1]:8080/model.gguf",
+        "http://[fc00::1]/model.gguf",
+        "http://[fe80::1]/model.gguf",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://2130706433/model.gguf",
+        "http://0x7f000001/model.gguf",
+    ];
+    for url in blocked {
+        assert!(
+            nf::download::validate_webseed_url_with_loopback(url, false).is_err(),
+            "expected webseed SSRF guard to block {url}"
+        );
+    }
+
+    // Valid public IP / host URLs pass
+    assert!(
+        nf::download::validate_webseed_url_with_loopback(
+            "https://93.184.216.34/model.gguf",
+            false
+        )
+        .is_ok()
+    );
+    // Loopback allowed ONLY when explicitly opted in
+    assert!(
+        nf::download::validate_webseed_url_with_loopback(
+            "http://127.0.0.1:8080/model.gguf",
+            true
+        )
+        .is_ok()
+    );
+    // Private/link-local remain blocked even when loopback opt-in is enabled
+    assert!(
+        nf::download::validate_webseed_url_with_loopback(
+            "http://169.254.169.254/latest/meta-data/",
+            true
+        )
+        .is_err()
+    );
+
+    // End-to-end download_file_http refuses loopback by default without connecting
+    let tmp = std::env::temp_dir().join(format!("nf-rs-ssrf-dl-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let err = match nf::download::download_file_http(
+        "http://127.0.0.1:1/secret.bin",
+        &tmp.join("secret.bin"),
+        &"00".repeat(32),
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("expected SSRF guard to refuse loopback webseed by default"),
+    };
+    assert!(err.contains("SSRF guard"), "expected SSRF guard error, got: {err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p2_9_systemd_unit_escapes_control_chars_quotes_backslashes_and_dollars() {
+    let args = vec![
+        "/usr/local/bin/nf".to_string(),
+        "pledge".to_string(),
+        "--dir".to_string(),
+        "/data/my \"quoted\"\\$HOME\nExecStartPost=/bin/evil\r".to_string(),
+    ];
+    let unit = nf::pledge::systemd_unit(&args);
+    assert!(
+        !unit.contains("\nExecStartPost="),
+        "newline injection must not create new systemd directives:\n{unit}"
+    );
+    assert!(
+        unit.contains(r#""/data/my \"quoted\"\\$$HOMEExecStartPost=/bin/evil""#),
+        "expected properly escaped ExecStart token in:\n{unit}"
+    );
+}
+
+#[test]
+fn p2_10_nostr_proxy_override_does_not_mutate_process_env() {
+    let before = std::env::var("NF_NOSTR_PROXY").ok();
+    nf_core::relay::set_nostr_proxy_override(Some("socks5h://127.0.0.1:9050"));
+    assert_eq!(
+        nf_core::relay::effective_nostr_proxy().as_deref(),
+        Some("socks5h://127.0.0.1:9050")
+    );
+    assert_eq!(
+        std::env::var("NF_NOSTR_PROXY").ok(),
+        before,
+        "set_nostr_proxy_override must never mutate process environment"
+    );
+    nf_core::relay::set_nostr_proxy_override(None);
+}

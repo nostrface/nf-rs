@@ -469,3 +469,158 @@ async fn full_migration_http_views_and_websocket_parity() {
     relay.close().await;
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn extract_rate_limit_ip_respects_proxy_headers_on_loopback() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000);
+    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 50000);
+
+    // Bare loopback without proxy headers remains uncapped (None)
+    let empty = axum::http::HeaderMap::new();
+    assert_eq!(nf_relay::server::extract_rate_limit_ip(loopback, &empty), None);
+
+    // Non-loopback peer always uses peer IP
+    assert_eq!(
+        nf_relay::server::extract_rate_limit_ip(remote, &empty).as_deref(),
+        Some("203.0.113.9")
+    );
+
+    // CF-Connecting-IP takes precedence over X-Real-IP and X-Forwarded-For on loopback
+    let mut hdrs = axum::http::HeaderMap::new();
+    hdrs.insert("cf-connecting-ip", "198.51.100.10".parse().unwrap());
+    hdrs.insert("x-real-ip", "198.51.100.20".parse().unwrap());
+    hdrs.insert("x-forwarded-for", "198.51.100.30, 10.0.0.1".parse().unwrap());
+    assert_eq!(
+        nf_relay::server::extract_rate_limit_ip(loopback, &hdrs).as_deref(),
+        Some("198.51.100.10")
+    );
+
+    // X-Real-IP fallback
+    hdrs.remove("cf-connecting-ip");
+    assert_eq!(
+        nf_relay::server::extract_rate_limit_ip(loopback, &hdrs).as_deref(),
+        Some("198.51.100.20")
+    );
+
+    // X-Forwarded-For first IP fallback
+    hdrs.remove("x-real-ip");
+    assert_eq!(
+        nf_relay::server::extract_rate_limit_ip(loopback, &hdrs).as_deref(),
+        Some("198.51.100.30")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn req_flood_filter_cap_and_forwarded_ip_enforcement() {
+    let relay = start_relay(RelayConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        data_path: None,
+        lineage_path: None,
+        hf_metrics_path: None,
+        trusted_scrapers: HashSet::new(),
+        chat_limit: None,
+    })
+    .await
+    .expect("start memory relay");
+
+    let ws_url = relay.url.clone();
+
+    tokio::task::spawn_blocking(move || {
+        use tungstenite::client::IntoClientRequest;
+        use tungstenite::Message;
+
+        // 1. Connect with CF-Connecting-IP header so per-IP rate limits apply over loopback
+        let mut req = ws_url.clone().into_client_request().unwrap();
+        req.headers_mut()
+            .insert("CF-Connecting-IP", "198.51.100.77".parse().unwrap());
+        let (mut ws, _resp) = tungstenite::connect(req).expect("ws connect");
+        if let tungstenite::stream::MaybeTlsStream::Plain(ref s) = ws.get_ref() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        }
+
+        // 2. Oversized filter array (>256 ids) is rejected with NOTICE
+        let huge_ids: Vec<String> = (0..300).map(|i| format!("{i:064x}")).collect();
+        let huge_req = json!(["REQ", "huge", {"ids": huge_ids}]).to_string();
+        ws.send(Message::Text(huge_req.into())).unwrap();
+        let reply = ws.read().unwrap().into_text().unwrap();
+        assert!(
+            reply.contains("NOTICE") && reply.contains("filter array exceeds maximum length"),
+            "expected filter array cap NOTICE, got: {reply}"
+        );
+
+        // 3. Repeated REQ flood on the same sub_id stays bounded (either EOSE or concurrent-query NOTICE)
+        for _ in 0..25 {
+            ws.send(Message::Text(r#"["REQ","flood",{}]"#.into())).unwrap();
+        }
+        let mut saw_eose = 0usize;
+        let mut saw_rate_notice = 0usize;
+        while let Ok(msg) = ws.read() {
+            if let Ok(txt) = msg.into_text() {
+                if txt.contains(r#"["EOSE","flood"]"#) {
+                    saw_eose += 1;
+                } else if txt.contains("rate-limited: too many concurrent queries") {
+                    saw_rate_notice += 1;
+                }
+            }
+            if saw_eose + saw_rate_notice >= 25 {
+                break;
+            }
+        }
+        assert!(
+            saw_eose > 0,
+            "at least one REQ must complete cleanly with EOSE (eose={saw_eose}, rate_notice={saw_rate_notice})"
+        );
+
+        // 4. Exceeding MAX_MSGS_PER_10S_WINDOW (300) on forwarded IP triggers rate-limit NOTICE
+        let mut got_msg_rate_limit = false;
+        for i in 0..320 {
+            let frame = format!(r#"["CLOSE","noop-{i}"]"#);
+            ws.send(Message::Text(frame.into())).unwrap();
+        }
+        for _ in 0..50 {
+            match ws.read() {
+                Ok(msg) => {
+                    if let Ok(txt) = msg.into_text() {
+                        if txt.contains("rate-limited: too many messages") {
+                            got_msg_rate_limit = true;
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            got_msg_rate_limit,
+            "forwarded CF-Connecting-IP must enforce 300 msg / 10s rate limit"
+        );
+        let _ = ws.close(None);
+
+        // 5. Connection cap (64) enforced per forwarded IP (65th returns HTTP 429)
+        let mut open_conns = Vec::new();
+        for _ in 0..64 {
+            let mut r = ws_url.clone().into_client_request().unwrap();
+            r.headers_mut()
+                .insert("CF-Connecting-IP", "198.51.100.88".parse().unwrap());
+            let (sock, _) = tungstenite::connect(r).expect("conn within cap");
+            open_conns.push(sock);
+        }
+        let mut r65 = ws_url.clone().into_client_request().unwrap();
+        r65.headers_mut()
+            .insert("CF-Connecting-IP", "198.51.100.88".parse().unwrap());
+        let err65 = tungstenite::connect(r65).expect_err("65th conn must be rejected with 429");
+        let err_str = err65.to_string();
+        assert!(
+            err_str.contains("429"),
+            "expected HTTP 429 on 65th forwarded-IP connection, got: {err_str}"
+        );
+        drop(open_conns);
+    })
+    .await
+    .unwrap();
+
+    relay.close().await;
+}
