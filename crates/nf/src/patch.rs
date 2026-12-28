@@ -74,7 +74,7 @@ pub fn run_patch(
         Some("inspect") => {
             let Some(target) = args.positional.get(1) else {
                 return Err(
-                    "patch inspect: usage: nf patch inspect <file.safetensors|file.zlib|event-id>"
+                    "patch inspect: usage: nf patch inspect <file.safetensors|file.gguf|file.zlib|event-id>"
                         .into(),
                 );
             };
@@ -97,14 +97,13 @@ pub fn run_patch(
             run_patch_list(flag(args, "base").as_deref(), limit, &relays, transport, out)
         }
         Some("publish") => {
-            let file = args.positional.get(1);
-            let base_model_id = flag(args, "base").or_else(|| flag(args, "id"));
-            let (Some(file), Some(base_model_id)) = (file, base_model_id) else {
+            let Some(file) = args.positional.get(1) else {
                 return Err(
-                    "patch publish: usage: nf patch publish <file.safetensors|file.zlib> --base <org/model> [--title T] [--summary S] [--relays ...] [--nsec ...]"
+                    "patch publish: usage: nf patch publish <file.safetensors|file.gguf|file.zlib> [--base <org/model>] [--title T] [--summary S] [--relays ...] [--nsec ...]"
                         .into(),
                 );
             };
+            let base_model_id = flag(args, "base").or_else(|| flag(args, "id"));
             run_patch_publish(
                 PatchPublishOpts {
                     file: file.clone(),
@@ -168,55 +167,59 @@ pub fn run_patch_inspect(
         let parsed = fetch_patch_event_by_id(target, relays, transport)?;
         let verified = decode_and_verify_weight_patch(&parsed)?;
         let npub = encode_npub(&parsed.pubkey)?;
-        write_json_pretty(
-            out,
-            &json!({
-                "ok": true,
-                "source": "nostr",
-                "eventId": parsed.id,
-                "pubkey": parsed.pubkey,
-                "npub": npub,
-                "createdAt": parsed.created_at,
-                "title": parsed.title,
-                "baseModelId": parsed.base_model_id,
-                "baseInfoHashHex": parsed.base_info_hash_hex,
-                "summary": parsed.summary,
-                "format": verified.header.format,
-                "sha256": parsed.sha256,
-                "zlibSha256": parsed.zlib_sha256,
-                "rawSize": verified.safetensors_bytes.len(),
-                "zlibSize": verified.zlib_bytes.len(),
-                "qrReady": parsed.qr_ready,
-                "qrMaxBytes": MAX_QR_BINARY_BYTES,
-                "layers": verified.header.layers,
-                "rank1Layers": verified.header.rank1_layers,
-                "tensors": verified.header.tensors,
-            }),
-        );
+        let mut payload = json!({
+            "ok": true,
+            "source": "nostr",
+            "eventId": parsed.id,
+            "pubkey": parsed.pubkey,
+            "npub": npub,
+            "createdAt": parsed.created_at,
+            "title": parsed.title,
+            "baseModelId": parsed.base_model_id,
+            "baseInfoHashHex": parsed.base_info_hash_hex,
+            "summary": parsed.summary,
+            "format": verified.header.format,
+            "container": verified.header.container,
+            "sha256": parsed.sha256,
+            "zlibSha256": parsed.zlib_sha256,
+            "rawSize": verified.safetensors_bytes.len(),
+            "zlibSize": verified.zlib_bytes.len(),
+            "qrReady": parsed.qr_ready,
+            "qrMaxBytes": MAX_QR_BINARY_BYTES,
+            "layers": verified.header.layers,
+            "rank1Layers": verified.header.rank1_layers,
+            "tensors": verified.header.tensors,
+        });
+        if let Some(ref glp) = verified.header.glp {
+            payload["glp"] = json!(glp);
+        }
+        write_json_pretty(out, &payload);
         return Ok(0);
     }
 
     let resolved = resolve_path(target)?;
     let bytes = fs::read(&resolved)?;
     let inspected = inspect_weight_patch_bytes(&bytes)?;
-    write_json_pretty(
-        out,
-        &json!({
-            "ok": true,
-            "source": "file",
-            "file": resolved.to_string_lossy(),
-            "format": inspected.header.format,
-            "sha256": inspected.sha256,
-            "zlibSha256": inspected.zlib_sha256,
-            "rawSize": inspected.safetensors_bytes.len(),
-            "zlibSize": inspected.zlib_bytes.len(),
-            "qrReady": inspected.qr_ready,
-            "qrMaxBytes": MAX_QR_BINARY_BYTES,
-            "layers": inspected.header.layers,
-            "rank1Layers": inspected.header.rank1_layers,
-            "tensors": inspected.header.tensors,
-        }),
-    );
+    let mut payload = json!({
+        "ok": true,
+        "source": "file",
+        "file": resolved.to_string_lossy(),
+        "format": inspected.header.format,
+        "container": inspected.header.container,
+        "sha256": inspected.sha256,
+        "zlibSha256": inspected.zlib_sha256,
+        "rawSize": inspected.safetensors_bytes.len(),
+        "zlibSize": inspected.zlib_bytes.len(),
+        "qrReady": inspected.qr_ready,
+        "qrMaxBytes": MAX_QR_BINARY_BYTES,
+        "layers": inspected.header.layers,
+        "rank1Layers": inspected.header.rank1_layers,
+        "tensors": inspected.header.tensors,
+    });
+    if let Some(ref glp) = inspected.header.glp {
+        payload["glp"] = json!(glp);
+    }
+    write_json_pretty(out, &payload);
     Ok(0)
 }
 
@@ -288,7 +291,7 @@ pub fn run_patch_list(
 
 pub struct PatchPublishOpts {
     pub file: String,
-    pub base_model_id: String,
+    pub base_model_id: Option<String>,
     pub title: Option<String>,
     pub base_info_hash_hex: Option<String>,
     pub summary: Option<String>,
@@ -306,37 +309,65 @@ pub fn run_patch_publish(
     let resolved = resolve_path(&opts.file)?;
     let bytes = fs::read(&resolved)?;
     let inspected = inspect_weight_patch_bytes(&bytes)?;
+    let base_model_id = opts
+        .base_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            inspected
+                .header
+                .glp
+                .as_ref()
+                .and_then(|g| g.base_model.clone())
+        })
+        .ok_or_else(|| {
+            "patch publish: --base <org/model> is required (not found in GLP metadata)".to_string()
+        })?;
     let title = opts
         .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| inspected.header.glp.as_ref().and_then(|g| g.name.clone()))
         .unwrap_or_else(|| {
-            let short_base = opts
-                .base_model_id
-                .rsplit('/')
-                .next()
-                .unwrap_or(&opts.base_model_id);
+            let short_base = base_model_id.rsplit('/').next().unwrap_or(&base_model_id);
             format!("{short_base} {} patch", inspected.header.format.as_str())
+        });
+    let summary = opts
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            inspected
+                .header
+                .glp
+                .as_ref()
+                .and_then(|g| g.description.clone())
         });
 
     if opts.dry_run {
-        write_json_pretty(
-            out,
-            &json!({
-                "ok": true,
-                "dryRun": true,
-                "title": title,
-                "baseModelId": opts.base_model_id,
-                "format": inspected.header.format,
-                "rawSize": inspected.safetensors_bytes.len(),
-                "zlibSize": inspected.zlib_bytes.len(),
-                "qrReady": inspected.qr_ready,
-                "layers": inspected.header.layers,
-                "sha256": inspected.sha256,
-            }),
-        );
+        let mut payload = json!({
+            "ok": true,
+            "dryRun": true,
+            "title": title,
+            "baseModelId": base_model_id,
+            "summary": summary,
+            "format": inspected.header.format,
+            "rawSize": inspected.safetensors_bytes.len(),
+            "zlibSize": inspected.zlib_bytes.len(),
+            "qrReady": inspected.qr_ready,
+            "layers": inspected.header.layers,
+            "sha256": inspected.sha256,
+        });
+        if let Some(ref glp) = inspected.header.glp {
+            payload["glp"] = json!(glp);
+        }
+        write_json_pretty(out, &payload);
         return Ok(0);
     }
 
@@ -351,10 +382,10 @@ pub fn run_patch_publish(
     let event = create_weight_patch_event(
         &WeightPatchInput {
             title: title.clone(),
-            base_model_id: opts.base_model_id.clone(),
+            base_model_id: base_model_id.clone(),
             base_info_hash_hex: opts.base_info_hash_hex,
             base_event_id: None,
-            summary: opts.summary,
+            summary,
             tags: opts.tags,
             safetensors_bytes: None,
             zlib_bytes: Some(inspected.zlib_bytes.clone()),
@@ -365,23 +396,24 @@ pub fn run_patch_publish(
 
     let res = transport.publish(&opts.relays, PATCH_RELAY_TIMEOUT_MS, &event)?;
     let npub = encode_npub(&event.pubkey)?;
-    write_json_pretty(
-        out,
-        &json!({
-            "ok": res.accepted,
-            "eventId": event.id,
-            "pubkey": event.pubkey,
-            "npub": npub,
-            "title": title,
-            "baseModelId": opts.base_model_id,
-            "format": inspected.header.format,
-            "rawSize": inspected.safetensors_bytes.len(),
-            "zlibSize": inspected.zlib_bytes.len(),
-            "qrReady": inspected.qr_ready,
-            "sha256": inspected.sha256,
-            "relaysAccepted": res.accepted_by.len(),
-        }),
-    );
+    let mut payload = json!({
+        "ok": res.accepted,
+        "eventId": event.id,
+        "pubkey": event.pubkey,
+        "npub": npub,
+        "title": title,
+        "baseModelId": base_model_id,
+        "format": inspected.header.format,
+        "rawSize": inspected.safetensors_bytes.len(),
+        "zlibSize": inspected.zlib_bytes.len(),
+        "qrReady": inspected.qr_ready,
+        "sha256": inspected.sha256,
+        "relaysAccepted": res.accepted_by.len(),
+    });
+    if let Some(ref glp) = inspected.header.glp {
+        payload["glp"] = json!(glp);
+    }
+    write_json_pretty(out, &payload);
     Ok(if res.accepted { 0 } else { 1 })
 }
 
@@ -402,17 +434,37 @@ pub fn run_patch_export(
     };
     let resolved = resolve_path(out_path)?;
     fs::write(&resolved, out_bytes)?;
-    write_json_pretty(
-        out,
-        &json!({
-            "ok": true,
-            "eventId": parsed.id,
-            "out": resolved.to_string_lossy(),
-            "encoding": if zlib { "zlib" } else { "safetensors" },
-            "bytes": out_bytes.len(),
-            "sha256": parsed.sha256,
-        }),
-    );
+    let is_glp = verified.header.format == WeightPatchFormat::GlpGguf;
+    let encoding = if zlib {
+        "zlib"
+    } else if is_glp {
+        "gguf"
+    } else {
+        "safetensors"
+    };
+    let mut payload = json!({
+        "ok": true,
+        "eventId": parsed.id,
+        "out": resolved.to_string_lossy(),
+        "encoding": encoding,
+        "bytes": out_bytes.len(),
+        "sha256": parsed.sha256,
+    });
+    if is_glp {
+        let alpha = verified
+            .header
+            .glp
+            .as_ref()
+            .and_then(|g| g.alpha_default)
+            .or(parsed.glp_alpha)
+            .unwrap_or(1.0);
+        payload["ds41ServeHint"] = Value::String(format!(
+            "--glp {} --glp-alpha {} --glp-dual-model",
+            resolved.to_string_lossy(),
+            alpha
+        ));
+    }
+    write_json_pretty(out, &payload);
     Ok(0)
 }
 
@@ -523,16 +575,29 @@ pub fn run_patch_apply(
     out: &mut dyn Write,
 ) -> Res<i32> {
     let target_trimmed = opts.target.trim();
-    let safetensors_bytes = if is_hex64(target_trimmed) {
+    let (safetensors_bytes, patch_header) = if is_hex64(target_trimmed) {
         let parsed = fetch_patch_event_by_id(target_trimmed, &opts.relays, transport)?;
-        decode_and_verify_weight_patch(&parsed)?.safetensors_bytes
+        let verified = decode_and_verify_weight_patch(&parsed)?;
+        (verified.safetensors_bytes, verified.header)
     } else {
         let resolved = resolve_path(target_trimmed)?;
         let raw = fs::read(&resolved)?;
-        inspect_weight_patch_bytes(&raw)?.safetensors_bytes
+        let inspected = inspect_weight_patch_bytes(&raw)?;
+        (inspected.safetensors_bytes, inspected.header)
     };
 
-    let patch_header = parse_safetensors_header(&safetensors_bytes)?;
+    if patch_header.format == WeightPatchFormat::GlpGguf {
+        let export_ref = if is_hex64(target_trimmed) {
+            target_trimmed
+        } else {
+            "<id>"
+        };
+        return Err(format!(
+            "patch apply: GLP steering vectors (glp-gguf) require zero weight repacking — export with `nf patch export {export_ref} --out vector.gguf` and pass `--glp vector.gguf --glp-dual-model` to `ds41-serve`"
+        )
+        .into());
+    }
+
     if patch_header.format != WeightPatchFormat::Rank1Q4 || patch_header.rank1_layers.is_empty() {
         return Err(format!(
             "patch apply: currently supports rank1-q4 patches (got \"{}\"); use 'nf patch export' to save raw safetensors",

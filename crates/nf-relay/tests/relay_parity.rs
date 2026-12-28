@@ -705,3 +705,173 @@ async fn nip09_tombstone_prevents_resurrection_and_traversal_d_rejected() {
 
     relay.close().await;
 }
+
+fn make_large_glp_gguf(layers: u32, hidden: usize) -> Vec<u8> {
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+
+    // Build incompressible pseudo-random unit-norm F32 vectors so zlib > 100 KiB
+    let mut tensor_bytes: Vec<Vec<u8>> = Vec::with_capacity(layers as usize);
+    let mut state: u64 = 0xfeed_face_cafe_babe;
+    for l in 1..=layers {
+        state ^= (l as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut vals = Vec::with_capacity(hidden);
+        let mut sum_sq: f64 = 0.0;
+        for _ in 0..hidden {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let x = (((state >> 40) as f64) / ((1u64 << 24) as f64)) * 2.0 - 1.0;
+            vals.push(x);
+            sum_sq += x * x;
+        }
+        let norm = sum_sq.sqrt().max(1e-12);
+        let mut raw = Vec::with_capacity(hidden * 4);
+        for x in vals {
+            raw.extend_from_slice(&((x / norm) as f32).to_le_bytes());
+        }
+        tensor_bytes.push(raw);
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(layers as u64).to_le_bytes());
+    out.extend_from_slice(&5u64.to_le_bytes()); // 5 KVs
+
+    // KV 1: glp.spec_version = 3
+    push_str(&mut out, "glp.spec_version");
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes());
+    // KV 2: glp.mode = "project"
+    push_str(&mut out, "glp.mode");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut out, "project");
+    // KV 3: glp.hook_point = "hc_fold_pre_engram"
+    push_str(&mut out, "glp.hook_point");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut out, "hc_fold_pre_engram");
+    // KV 4: glp.alpha_default = 1.0
+    push_str(&mut out, "glp.alpha_default");
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(&1.0f32.to_le_bytes());
+    // KV 5: glp.base_model
+    push_str(&mut out, "glp.base_model");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut out, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+
+    let stride = (hidden * 4) as u64;
+    for l in 1..=layers {
+        push_str(&mut out, &format!("direction.{l}"));
+        out.extend_from_slice(&1u32.to_le_bytes()); // n_dims = 1
+        out.extend_from_slice(&(hidden as u64).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // F32
+        out.extend_from_slice(&(((l - 1) as u64) * stride).to_le_bytes());
+    }
+
+    let rem = out.len() % 32;
+    if rem != 0 {
+        out.resize(out.len() + (32 - rem), 0u8);
+    }
+    for tb in tensor_bytes {
+        out.extend_from_slice(&tb);
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_glp_gguf_kind_2006_publish_fetch_and_patches_json() {
+    let relay = start_relay(RelayConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        ..RelayConfig::default()
+    })
+    .await
+    .expect("start_relay");
+
+    // 16 layers * 2560 F32 = 163,840 B raw; random unit floats compress to ~150 KiB zlib (>100 KiB)
+    // and ~200 KiB base64 JSON event (> old 64 KiB patch cap).
+    let gguf = make_large_glp_gguf(16, 2560);
+    let sk = [0x77u8; 32];
+    let patch_ev = create_weight_patch_event(
+        &WeightPatchInput {
+            title: "DeepSeek V4.1 GLP Steering L1-16".into(),
+            base_model_id: "deepseek-ai/DeepSeek-V4.1-Flash-1214".into(),
+            safetensors_bytes: Some(gguf.clone()),
+            summary: Some("Large Weightless GLP GGUF steering vector".into()),
+            created_at: Some(now_secs()),
+            ..Default::default()
+        },
+        &sk,
+    )
+    .expect("create large glp-gguf kind:2006 event");
+
+    let serialized_len = serde_json::to_string(&patch_ev).unwrap().len();
+    assert!(
+        serialized_len > 100 * 1024,
+        "expected >100 KiB kind:2006 event, got {serialized_len} bytes"
+    );
+
+    let ws_url = relay.url.clone();
+    let expected_id = patch_ev.id.clone();
+    let base_http = format!("http://127.0.0.1:{}", relay.port);
+
+    tokio::task::spawn_blocking(move || {
+        let pool = RelayPool::new(
+            vec![ws_url],
+            Some(RelayPoolOptions {
+                timeout_ms: Some(5000),
+            }),
+        );
+        pool.connect().expect("ws connect");
+        let pub_res = pool.publish(&patch_ev).expect("publish glp-gguf");
+        assert!(
+            pub_res.accepted,
+            "relay must accept >100 KiB glp-gguf kind:2006 event"
+        );
+
+        let fetched = pool
+            .query(&json!({ "ids": [expected_id.clone()], "kinds": [2006] }))
+            .expect("query glp-gguf");
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].id, expected_id);
+
+        let parsed = nf_core::patch::parse_weight_patch_event(&fetched[0])
+            .expect("parse fetched glp-gguf");
+        assert_eq!(parsed.format, nf_core::patch::WeightPatchFormat::GlpGguf);
+        assert_eq!(parsed.encoding, nf_core::patch::GLP_GGUF_ENCODING);
+        assert_eq!(parsed.glp_layers.as_deref(), Some("L1-16"));
+        let verified = nf_core::patch::decode_and_verify_weight_patch(&parsed)
+            .expect("verify fetched glp-gguf");
+        assert_eq!(verified.safetensors_bytes, gguf);
+        pool.close();
+
+        // Wait briefly for SWR view revalidation and confirm /patches.json serves the GLP patch
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build(),
+        );
+        let mut found = false;
+        for _ in 0..20 {
+            let mut resp = agent.get(&format!("{base_http}/patches.json")).call().unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            let body: Value =
+                serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+            if body["totalPatches"].as_u64() == Some(1) {
+                assert_eq!(body["patches"][0]["id"], expected_id);
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(found, "/patches.json must serve the published glp-gguf event");
+    })
+    .await
+    .unwrap();
+
+    relay.close().await;
+}

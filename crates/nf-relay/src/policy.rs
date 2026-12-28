@@ -22,10 +22,12 @@ pub const MAX_REQ_LIMIT: usize = 10_000;
 pub const DELETION_KIND: u32 = 5;
 pub const REACTION_EVENT_KIND: u32 = 7;
 
-/// Large multi-thousand-file models/datasets (e.g. 5,500+ parquet/voice files) legitimately
-/// reach ~1.5-1.9 MiB inside a 2 MiB NIP-01 frame; all other kinds stay capped at 512 KiB.
+/// Large multi-thousand-file models/datasets (e.g. 5,500+ parquet/voice files) and
+/// Weightless GLP GGUF kind-2006 steering patches legitimately reach ~1.35-1.9 MiB
+/// inside a 2 MiB NIP-01 frame; all other kinds stay capped at 512 KiB.
 pub fn max_event_bytes_for_kind(kind: u32) -> usize {
     if kind == 2003
+        || kind == WEIGHT_PATCH_EVENT_KIND
         || kind == OAP_MANIFEST_EVENT_KIND
         || kind == OAP_LEGACY_MANIFEST_EVENT_KIND
     {

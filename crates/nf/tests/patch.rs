@@ -591,3 +591,172 @@ fn apply_rejects_shape_mismatch_bad_dtype_and_tampered_event() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn build_mock_glp_gguf() -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+
+    let vec_vals: [f32; 4] = [0.5, -0.5, 0.5, 0.5]; // unit norm = 1.0
+    let mut tensor_data = Vec::new();
+    for v in vec_vals {
+        tensor_data.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut h = Sha256::new();
+    h.update(&tensor_data);
+    let content_sha = hex::encode(h.finalize());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+    out.extend_from_slice(&8u64.to_le_bytes()); // 8 KVs
+
+    push_str(&mut out, "glp.spec_version");
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes());
+
+    push_str(&mut out, "glp.mode");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut out, "project");
+
+    push_str(&mut out, "glp.hook_point");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut out, "hc_fold_pre_engram");
+
+    push_str(&mut out, "glp.alpha_default");
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(&1.5f32.to_le_bytes());
+
+    push_str(&mut out, "glp.base_model");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut out, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+
+    push_str(&mut out, "general.name");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut out, "glp.dsv41-auto-title");
+
+    push_str(&mut out, "general.description");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut out, "Auto summary from GLP description");
+
+    push_str(&mut out, "glp.content_sha256");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut out, &content_sha);
+
+    push_str(&mut out, "direction.1");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&4u64.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+
+    let rem = out.len() % 32;
+    if rem != 0 {
+        out.resize(out.len() + (32 - rem), 0u8);
+    }
+    out.extend_from_slice(&tensor_data);
+    out
+}
+
+#[test]
+fn cli_glp_gguf_inspect_publish_export_and_apply_hint() {
+    let dir = temp_dir("glp-cli");
+    let gguf_file = dir.join("vector.gguf");
+    let exported_gguf = dir.join("exported.gguf");
+    let dummy_model = dir.join("model.safetensors");
+    let gguf_bytes = build_mock_glp_gguf();
+    fs::write(&gguf_file, &gguf_bytes).unwrap();
+    fs::write(&dummy_model, build_model_f32("model.layers.0.proj.weight", 1.0)).unwrap();
+
+    let relay = MockRelay::new();
+    let mut secret = [0u8; 32];
+    secret[31] = 77;
+    let nsec = encode_nsec(&secret);
+
+    // 1. patch inspect local .gguf includes `glp` metadata
+    let (code, out) = run(&["patch", "inspect", gguf_file.to_str().unwrap()], &relay);
+    assert_eq!(code, 0, "inspect glp file: {out}");
+    let insp: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(insp["format"], "glp-gguf");
+    assert_eq!(insp["container"], "gguf");
+    assert_eq!(insp["glp"]["specVersion"], 3);
+    assert_eq!(insp["glp"]["hookPoint"], "hc_fold_pre_engram");
+    assert_eq!(insp["glp"]["layerRange"], "L1");
+
+    // 2. patch publish omitting --base, --title, --summary auto-fills from GLP metadata
+    let (code_pub, out_pub) = run(
+        &[
+            "patch",
+            "publish",
+            gguf_file.to_str().unwrap(),
+            "--relay",
+            "ws://mock",
+            "--nsec",
+            &nsec,
+        ],
+        &relay,
+    );
+    assert_eq!(code_pub, 0, "publish glp: {out_pub}");
+    let pub_json: Value = serde_json::from_str(&out_pub).unwrap();
+    assert_eq!(pub_json["ok"], true);
+    assert_eq!(pub_json["format"], "glp-gguf");
+    assert_eq!(pub_json["baseModelId"], "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+    assert_eq!(pub_json["title"], "glp.dsv41-auto-title");
+    let event_id = pub_json["eventId"].as_str().unwrap().to_string();
+
+    // 3. patch inspect by event ID includes `glp` metadata & auto summary
+    let (code_in, out_in) = run(
+        &["patch", "inspect", &event_id, "--relay", "ws://mock"],
+        &relay,
+    );
+    assert_eq!(code_in, 0, "inspect glp nostr: {out_in}");
+    let in_json: Value = serde_json::from_str(&out_in).unwrap();
+    assert_eq!(in_json["summary"], "Auto summary from GLP description");
+    assert_eq!(in_json["glp"]["hiddenSize"], 4);
+
+    // 4. patch export reports encoding "gguf" and ds41ServeHint
+    let (code_exp, out_exp) = run(
+        &[
+            "patch",
+            "export",
+            &event_id,
+            "--out",
+            exported_gguf.to_str().unwrap(),
+            "--relay",
+            "ws://mock",
+        ],
+        &relay,
+    );
+    assert_eq!(code_exp, 0, "export glp: {out_exp}");
+    let exp_json: Value = serde_json::from_str(&out_exp).unwrap();
+    assert_eq!(exp_json["encoding"], "gguf");
+    let hint = exp_json["ds41ServeHint"].as_str().unwrap();
+    assert!(hint.contains("--glp "), "hint: {hint}");
+    assert!(hint.contains("--glp-alpha 1.5"), "hint: {hint}");
+    assert!(hint.contains("--glp-dual-model"), "hint: {hint}");
+    assert_eq!(fs::read(&exported_gguf).unwrap(), gguf_bytes);
+
+    // 5. patch apply gives helpful zero-weight-repacking message
+    let (code_app, out_app) = run(
+        &[
+            "patch",
+            "apply",
+            &event_id,
+            "--model",
+            dummy_model.to_str().unwrap(),
+            "--relay",
+            "ws://mock",
+        ],
+        &relay,
+    );
+    assert_eq!(code_app, 1);
+    assert!(out_app.contains("zero weight repacking"), "got: {out_app}");
+    assert!(out_app.contains("nf patch export"), "got: {out_app}");
+    assert!(out_app.contains("--glp vector.gguf --glp-dual-model"), "got: {out_app}");
+    assert!(out_app.contains("ds41-serve"), "got: {out_app}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

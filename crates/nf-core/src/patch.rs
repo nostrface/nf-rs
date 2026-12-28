@@ -25,16 +25,23 @@ use crate::event::{finalize_event, verify_event, Event, EventTemplate};
 
 pub const WEIGHT_PATCH_EVENT_KIND: u32 = 2006;
 
-/// Max zlib-compressed payload size allowed in a kind-2006 event (64 KiB).
+/// Max zlib-compressed payload size allowed in a kind-2006 safetensors event (64 KiB).
 pub const MAX_PATCH_ZLIB_BYTES: usize = 64 * 1024;
 
 /// Max uncompressed safetensors size (512 KiB zip-bomb safety cap).
 pub const MAX_PATCH_RAW_BYTES: usize = 512 * 1024;
 
+/// Max zlib-compressed payload size allowed in a kind-2006 Weightless GLP GGUF event (1 MiB).
+pub const MAX_GLP_PATCH_ZLIB_BYTES: usize = 1024 * 1024;
+
+/// Max uncompressed Weightless GLP GGUF size (1.5 MiB zip-bomb safety cap).
+pub const MAX_GLP_PATCH_RAW_BYTES: usize = 1536 * 1024;
+
 /// Max binary payload capacity of a single Version-40 ECC-L QR code.
 pub const MAX_QR_BINARY_BYTES: usize = 2953;
 
 pub const PATCH_ENCODING: &str = "safetensors+zlib+base64";
+pub const GLP_GGUF_ENCODING: &str = "gguf+zlib+base64";
 
 const BASE64_DECODER: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -49,6 +56,8 @@ pub enum WeightPatchFormat {
     Lora,
     #[serde(rename = "steering")]
     Steering,
+    #[serde(rename = "glp-gguf")]
+    GlpGguf,
     #[serde(rename = "safetensors")]
     Safetensors,
 }
@@ -59,6 +68,7 @@ impl WeightPatchFormat {
             WeightPatchFormat::Rank1Q4 => "rank1-q4",
             WeightPatchFormat::Lora => "lora",
             WeightPatchFormat::Steering => "steering",
+            WeightPatchFormat::GlpGguf => "glp-gguf",
             WeightPatchFormat::Safetensors => "safetensors",
         }
     }
@@ -68,6 +78,7 @@ impl WeightPatchFormat {
             "rank1-q4" => WeightPatchFormat::Rank1Q4,
             "lora" => WeightPatchFormat::Lora,
             "steering" => WeightPatchFormat::Steering,
+            "glp-gguf" => WeightPatchFormat::GlpGguf,
             _ => WeightPatchFormat::Safetensors,
         }
     }
@@ -99,6 +110,41 @@ pub struct Rank1LayerDescriptor {
     pub scales: Option<[f32; 3]>,
 }
 
+fn default_container() -> String {
+    "safetensors".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedGlpMetadata {
+    pub spec_version: u32,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_point: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha_default: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
+    pub hidden_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub layer_indices: Vec<u32>,
+    pub layer_range: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    pub computed_content_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedSafetensorsHeader {
@@ -111,6 +157,12 @@ pub struct ParsedSafetensorsHeader {
     pub format: WeightPatchFormat,
     /// Extracted rank-1 Q4 layer descriptors when `format == WeightPatchFormat::Rank1Q4`.
     pub rank1_layers: Vec<Rank1LayerDescriptor>,
+    /// Container format: `"safetensors"` or `"gguf"`.
+    #[serde(default = "default_container")]
+    pub container: String,
+    /// Weightless GLP GGUF v3 metadata when `format == WeightPatchFormat::GlpGguf`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glp: Option<ParsedGlpMetadata>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,7 +185,7 @@ pub struct WeightPatchInput {
     pub created_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedWeightPatchEvent {
     pub event: Event,
@@ -160,6 +212,18 @@ pub struct ParsedWeightPatchEvent {
     pub tags: Vec<String>,
     /// Base64-encoded zlib payload stored in `event.content`.
     pub payload_base64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glp_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glp_hook: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glp_alpha: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glp_hidden: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glp_layers: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glp_content_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -547,6 +611,791 @@ pub fn parse_safetensors_header(raw: &[u8]) -> Result<ParsedSafetensorsHeader, S
         layers,
         format,
         rank1_layers,
+        container: default_container(),
+        glp: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Weightless GLP GGUF v3 header parser & cryptographic validator
+// ---------------------------------------------------------------------------
+
+const MAX_GGUF_TENSORS: u64 = 512;
+const MAX_GGUF_KVS: u64 = 2048;
+const MAX_GGUF_STRING_BYTES: u64 = 65_536;
+const MAX_GGUF_ARRAY_LEN: u64 = 8_192;
+const MAX_GGUF_ALIGNMENT: usize = 65_536;
+const DEFAULT_GGUF_ALIGNMENT: usize = 32;
+const MAX_GGUF_ARRAY_DEPTH: usize = 4;
+
+/// Returns true when `bytes` begins with the 4-byte `"GGUF"` magic header.
+pub fn is_gguf_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[0..4] == b"GGUF"
+}
+
+struct GgufCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> GgufCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "GGUF offset overflow".to_string())?;
+        if end > self.buf.len() {
+            return Err("Unexpected EOF while parsing GGUF header".into());
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_i8(&mut self) -> Result<i8, String> {
+        Ok(self.read_u8()? as i8)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, String> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_i16(&mut self) -> Result<i16, String> {
+        let b = self.read_bytes(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, String> {
+        let b = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, String> {
+        let b = self.read_bytes(8)?;
+        Ok(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_f64(&mut self) -> Result<f64, String> {
+        let b = self.read_bytes(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_bool(&mut self) -> Result<bool, String> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(format!("Invalid GGUF bool value: {other}")),
+        }
+    }
+
+    fn read_string(&mut self) -> Result<String, String> {
+        let len = self.read_u64()?;
+        if len > MAX_GGUF_STRING_BYTES {
+            return Err(format!(
+                "GGUF string length ({len}) exceeds max {MAX_GGUF_STRING_BYTES}"
+            ));
+        }
+        let len_usize = usize::try_from(len).map_err(|_| "GGUF string length overflow")?;
+        let bytes = self.read_bytes(len_usize)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|e| format!("Invalid UTF-8 in GGUF string: {e}"))
+    }
+
+    fn read_value(&mut self, value_type: u32, depth: usize) -> Result<GgufValue, String> {
+        match value_type {
+            0 => Ok(GgufValue::U8(self.read_u8()?)),
+            1 => Ok(GgufValue::I8(self.read_i8()?)),
+            2 => Ok(GgufValue::U16(self.read_u16()?)),
+            3 => Ok(GgufValue::I16(self.read_i16()?)),
+            4 => Ok(GgufValue::U32(self.read_u32()?)),
+            5 => Ok(GgufValue::I32(self.read_i32()?)),
+            6 => Ok(GgufValue::F32(self.read_f32()?)),
+            7 => Ok(GgufValue::Bool(self.read_bool()?)),
+            8 => Ok(GgufValue::String(self.read_string()?)),
+            9 => {
+                if depth >= MAX_GGUF_ARRAY_DEPTH {
+                    return Err("GGUF array nesting exceeds max depth".into());
+                }
+                let elem_type = self.read_u32()?;
+                let count = self.read_u64()?;
+                if count > MAX_GGUF_ARRAY_LEN {
+                    return Err(format!(
+                        "GGUF array length ({count}) exceeds max {MAX_GGUF_ARRAY_LEN}"
+                    ));
+                }
+                let count_usize =
+                    usize::try_from(count).map_err(|_| "GGUF array length overflow")?;
+                let mut items = Vec::with_capacity(count_usize.min(256));
+                for _ in 0..count_usize {
+                    items.push(self.read_value(elem_type, depth + 1)?);
+                }
+                Ok(GgufValue::Array(items))
+            }
+            10 => Ok(GgufValue::U64(self.read_u64()?)),
+            11 => Ok(GgufValue::I64(self.read_i64()?)),
+            12 => Ok(GgufValue::F64(self.read_f64()?)),
+            other => Err(format!("Unsupported GGUF KV value type: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum GgufValue {
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    Bool(bool),
+    String(String),
+    Array(Vec<GgufValue>),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+}
+
+impl GgufValue {
+    fn as_u64(&self) -> Option<u64> {
+        match *self {
+            GgufValue::U8(v) => Some(v as u64),
+            GgufValue::I8(v) if v >= 0 => Some(v as u64),
+            GgufValue::U16(v) => Some(v as u64),
+            GgufValue::I16(v) if v >= 0 => Some(v as u64),
+            GgufValue::U32(v) => Some(v as u64),
+            GgufValue::I32(v) if v >= 0 => Some(v as u64),
+            GgufValue::U64(v) => Some(v),
+            GgufValue::I64(v) if v >= 0 => Some(v as u64),
+            _ => None,
+        }
+    }
+
+    fn as_u32(&self) -> Option<u32> {
+        self.as_u64().and_then(|v| u32::try_from(v).ok())
+    }
+
+    fn as_usize(&self) -> Option<usize> {
+        self.as_u64().and_then(|v| usize::try_from(v).ok())
+    }
+
+    fn as_f32(&self) -> Option<f32> {
+        match *self {
+            GgufValue::F32(v) => Some(v),
+            GgufValue::F64(v) if v.is_finite() => Some(v as f32),
+            GgufValue::U8(v) => Some(v as f32),
+            GgufValue::I8(v) => Some(v as f32),
+            GgufValue::U16(v) => Some(v as f32),
+            GgufValue::I16(v) => Some(v as f32),
+            GgufValue::U32(v) => Some(v as f32),
+            GgufValue::I32(v) => Some(v as f32),
+            GgufValue::U64(v) => Some(v as f32),
+            GgufValue::I64(v) => Some(v as f32),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            GgufValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn to_metadata_string(&self) -> String {
+        match self {
+            GgufValue::U8(v) => v.to_string(),
+            GgufValue::I8(v) => v.to_string(),
+            GgufValue::U16(v) => v.to_string(),
+            GgufValue::I16(v) => v.to_string(),
+            GgufValue::U32(v) => v.to_string(),
+            GgufValue::I32(v) => v.to_string(),
+            GgufValue::F32(v) => v.to_string(),
+            GgufValue::Bool(v) => v.to_string(),
+            GgufValue::String(s) => s.clone(),
+            GgufValue::Array(items) => items
+                .iter()
+                .map(GgufValue::to_metadata_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            GgufValue::U64(v) => v.to_string(),
+            GgufValue::I64(v) => v.to_string(),
+            GgufValue::F64(v) => v.to_string(),
+        }
+    }
+}
+
+fn parse_strict_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+fn parse_glp_tensor_layer(name: &str) -> Option<u32> {
+    if let Some(rest) = name.strip_prefix("direction.") {
+        return parse_strict_u32(rest);
+    }
+    if let Some(mid) = name
+        .strip_prefix("glp.layer.")
+        .and_then(|s| s.strip_suffix(".direction"))
+    {
+        return parse_strict_u32(mid);
+    }
+    if let Some(mid) = name
+        .strip_prefix("glp.layers.")
+        .and_then(|s| s.strip_suffix(".direction"))
+    {
+        return parse_strict_u32(mid);
+    }
+    if let Some(mid) = name
+        .strip_prefix("blk.")
+        .and_then(|s| s.strip_suffix(".glp.direction"))
+    {
+        return parse_strict_u32(mid);
+    }
+    if let Some(mid) = name
+        .strip_prefix("layer.")
+        .and_then(|s| s.strip_suffix(".direction"))
+    {
+        return parse_strict_u32(mid);
+    }
+    None
+}
+
+fn format_glp_layer_range(sorted_layers: &[u32]) -> String {
+    if sorted_layers.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = sorted_layers[0];
+    let mut prev = start;
+    for &layer in &sorted_layers[1..] {
+        if layer == prev.saturating_add(1) {
+            prev = layer;
+        } else {
+            if start == prev {
+                parts.push(format!("L{start}"));
+            } else {
+                parts.push(format!("L{start}-{prev}"));
+            }
+            start = layer;
+            prev = layer;
+        }
+    }
+    if start == prev {
+        parts.push(format!("L{start}"));
+    } else {
+        parts.push(format!("L{start}-{prev}"));
+    }
+    parts.join(",")
+}
+
+/// Strictly parse and validate a Weightless GLP GGUF v3 binary file.
+///
+/// Validates GGUF v3 header bounds, KV types `0..=12`, GLP metadata constraints,
+/// per-layer F32 direction tensor shapes/spans, finiteness, unit L2 norm
+/// (`|norm - 1.0| <= 1e-3`), `glp.layer_ids_zero_based`, and canonical SHA-256
+/// over raw F32 tensor bytes in ascending layer index order.
+pub fn parse_glp_gguf_header(raw: &[u8]) -> Result<ParsedSafetensorsHeader, String> {
+    if raw.len() < 24 || !is_gguf_header(raw) {
+        return Err("Invalid GGUF header magic or length".into());
+    }
+    let mut cur = GgufCursor::new(raw);
+    let _magic = cur.read_bytes(4)?;
+    let version = cur.read_u32()?;
+    if version != 3 {
+        return Err(format!("Unsupported GGUF version {version} (expected 3)"));
+    }
+    let tensor_count = cur.read_u64()?;
+    if tensor_count == 0 || tensor_count > MAX_GGUF_TENSORS {
+        return Err(format!(
+            "Invalid GGUF tensor count {tensor_count} (expected 1..={MAX_GGUF_TENSORS})"
+        ));
+    }
+    let kv_count = cur.read_u64()?;
+    if kv_count > MAX_GGUF_KVS {
+        return Err(format!(
+            "GGUF KV count ({kv_count}) exceeds max {MAX_GGUF_KVS}"
+        ));
+    }
+
+    let mut kv_map: BTreeMap<String, GgufValue> = BTreeMap::new();
+    let mut metadata: BTreeMap<String, String> = BTreeMap::new();
+    for _ in 0..kv_count {
+        let key = cur.read_string()?;
+        let value_type = cur.read_u32()?;
+        let value = cur.read_value(value_type, 0)?;
+        metadata.insert(key.clone(), value.to_metadata_string());
+        kv_map.insert(key, value);
+    }
+
+    // Alignment (default 32; must be non-zero power of 2 <= 65536)
+    let alignment = match kv_map.get("general.alignment") {
+        Some(v) => {
+            let a = v
+                .as_usize()
+                .ok_or_else(|| "Invalid general.alignment KV type".to_string())?;
+            if a == 0 || !a.is_power_of_two() || a > MAX_GGUF_ALIGNMENT {
+                return Err(format!(
+                    "Invalid general.alignment {a} (must be power of 2 in 1..={MAX_GGUF_ALIGNMENT})"
+                ));
+            }
+            a
+        }
+        None => DEFAULT_GGUF_ALIGNMENT,
+    };
+
+    // glp.spec_version / glp.version in 1..=3 (no conflict)
+    let spec_ver_kv = match kv_map.get("glp.spec_version") {
+        Some(v) => {
+            let n = v
+                .as_u32()
+                .ok_or_else(|| "Invalid glp.spec_version value".to_string())?;
+            if !(1..=3).contains(&n) {
+                return Err(format!(
+                    "Unsupported glp.spec_version {n} (expected 1..=3)"
+                ));
+            }
+            Some(n)
+        }
+        None => None,
+    };
+    let ver_kv = match kv_map.get("glp.version") {
+        Some(v) => {
+            let n = v
+                .as_u32()
+                .ok_or_else(|| "Invalid glp.version value".to_string())?;
+            if !(1..=3).contains(&n) {
+                return Err(format!("Unsupported glp.version {n} (expected 1..=3)"));
+            }
+            Some(n)
+        }
+        None => None,
+    };
+    let spec_version = match (spec_ver_kv, ver_kv) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(format!(
+                "Conflicting glp.spec_version ({a}) and glp.version ({b})"
+            ));
+        }
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        (None, None) => {
+            return Err("Missing required glp.spec_version or glp.version metadata".into());
+        }
+    };
+
+    // glp.mode (default "project", must be "project")
+    let mode = match kv_map.get("glp.mode") {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "glp.mode must be a string".to_string())?
+                .trim();
+            if s != "project" {
+                return Err(format!("Unsupported glp.mode \"{s}\" (expected \"project\")"));
+            }
+            s.to_string()
+        }
+        None => "project".to_string(),
+    };
+
+    // glp.alpha_default / glp.alpha if present: finite in [0.0, 8.0]
+    let parse_alpha = |key: &str| -> Result<Option<f32>, String> {
+        match kv_map.get(key) {
+            Some(v) => {
+                let a = v
+                    .as_f32()
+                    .ok_or_else(|| format!("Invalid {key} numeric value"))?;
+                if !a.is_finite() || !(0.0..=8.0).contains(&a) {
+                    return Err(format!("{key} ({a}) must be finite and in [0.0, 8.0]"));
+                }
+                Ok(Some(a))
+            }
+            None => Ok(None),
+        }
+    };
+    let alpha_default_kv = parse_alpha("glp.alpha_default")?;
+    let alpha_kv = parse_alpha("glp.alpha")?;
+    if let (Some(a), Some(b)) = (alpha_default_kv, alpha_kv) {
+        if (a - b).abs() > 1e-6 {
+            return Err(format!(
+                "Conflicting glp.alpha_default ({a}) and glp.alpha ({b})"
+            ));
+        }
+    }
+    let alpha_default = alpha_default_kv.or(alpha_kv);
+
+    // glp.rank if present == 1
+    let rank = match kv_map.get("glp.rank") {
+        Some(v) => {
+            let r = v
+                .as_u32()
+                .ok_or_else(|| "Invalid glp.rank value".to_string())?;
+            if r != 1 {
+                return Err(format!("Unsupported glp.rank {r} (expected 1)"));
+            }
+            Some(r)
+        }
+        None => None,
+    };
+
+    // glp.hidden_size if present
+    let kv_hidden_size = match kv_map.get("glp.hidden_size") {
+        Some(v) => {
+            let h = v
+                .as_usize()
+                .ok_or_else(|| "Invalid glp.hidden_size value".to_string())?;
+            if h == 0 {
+                return Err("glp.hidden_size must be >= 1".into());
+            }
+            Some(h)
+        }
+        None => None,
+    };
+
+    let get_opt_str = |key: &str| -> Option<String> {
+        kv_map
+            .get(key)
+            .and_then(GgufValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let hook_point = get_opt_str("glp.hook_point");
+    let base_model = get_opt_str("glp.base_model").or_else(|| {
+        let org = get_opt_str("general.base_model.0.organization");
+        let name = get_opt_str("general.base_model.0.name");
+        match (org, name) {
+            (Some(o), Some(n)) => Some(format!("{o}/{n}")),
+            (None, Some(n)) => Some(n),
+            _ => None,
+        }
+    });
+    let base_revision =
+        get_opt_str("glp.base_revision").or_else(|| get_opt_str("general.base_model.0.version"));
+    let author = get_opt_str("glp.author").or_else(|| get_opt_str("general.author"));
+    let license = get_opt_str("glp.license").or_else(|| get_opt_str("general.license"));
+    let name = get_opt_str("glp.name").or_else(|| get_opt_str("general.name"));
+    let description =
+        get_opt_str("glp.description").or_else(|| get_opt_str("general.description"));
+
+    let declared_content_sha256 = match kv_map.get("glp.content_sha256") {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "glp.content_sha256 must be a string".to_string())?
+                .trim()
+                .to_ascii_lowercase();
+            if !is_hex_lower_len(&s, 64) {
+                return Err(format!(
+                    "Invalid glp.content_sha256 \"{s}\" (expected 64 hex chars)"
+                ));
+            }
+            Some(s)
+        }
+        None => None,
+    };
+
+    // Parse tensor info entries
+    struct RawGgufTensor {
+        name: String,
+        layer_idx: u32,
+        shape: Vec<usize>,
+        offset: usize,
+        byte_length: usize,
+    }
+
+    let mut raw_tensors: Vec<RawGgufTensor> = Vec::with_capacity(tensor_count as usize);
+    let mut seen_layers: HashSet<u32> = HashSet::new();
+    let mut common_hidden: Option<usize> = None;
+
+    for _ in 0..tensor_count {
+        let tname = cur.read_string()?;
+        let n_dims = cur.read_u32()?;
+        if n_dims == 0 || n_dims > 4 {
+            return Err(format!(
+                "Invalid GGUF tensor rank {n_dims} for \"{tname}\""
+            ));
+        }
+        let mut dims = Vec::with_capacity(n_dims as usize);
+        for _ in 0..n_dims {
+            let d = usize::try_from(cur.read_u64()?)
+                .map_err(|_| format!("GGUF dimension overflow for \"{tname}\""))?;
+            dims.push(d);
+        }
+        let ggml_type = cur.read_u32()?;
+        let offset_u64 = cur.read_u64()?;
+        let offset = usize::try_from(offset_u64)
+            .map_err(|_| format!("GGUF tensor offset overflow for \"{tname}\""))?;
+
+        let Some(layer_idx) = parse_glp_tensor_layer(&tname) else {
+            return Err(format!(
+                "Unrecognized GLP tensor name \"{tname}\" (expected direction.<L>, glp.layer.<L>.direction, glp.layers.<L>.direction, blk.<L>.glp.direction, or layer.<L>.direction)"
+            ));
+        };
+        if !seen_layers.insert(layer_idx) {
+            return Err(format!("Duplicate GLP layer index {layer_idx} (\"{tname}\")"));
+        }
+        if ggml_type != 0 {
+            return Err(format!(
+                "Unsupported GGUF tensor dtype {ggml_type} for \"{tname}\" (expected 0 / F32)"
+            ));
+        }
+
+        let hidden_size = match dims.as_slice() {
+            [h] if *h >= 1 => *h,
+            [h, 1] if *h >= 1 => *h,
+            [1, h] if *h >= 1 => *h,
+            _ => {
+                return Err(format!(
+                    "Invalid GLP tensor shape {dims:?} for \"{tname}\" (expected [H], [H, 1], or [1, H] with H >= 1)"
+                ));
+            }
+        };
+        match common_hidden {
+            None => common_hidden = Some(hidden_size),
+            Some(expected_h) if expected_h != hidden_size => {
+                return Err(format!(
+                    "Inconsistent GLP hidden_size for \"{tname}\": got {hidden_size}, expected {expected_h}"
+                ));
+            }
+            Some(_) => {}
+        }
+
+        let byte_length = hidden_size
+            .checked_mul(4)
+            .ok_or_else(|| format!("GLP tensor byte length overflow for \"{tname}\""))?;
+
+        raw_tensors.push(RawGgufTensor {
+            name: tname,
+            layer_idx,
+            shape: dims,
+            offset,
+            byte_length,
+        });
+    }
+
+    let hidden_size = common_hidden.ok_or_else(|| "GGUF file contains no tensors".to_string())?;
+    if let Some(expected_h) = kv_hidden_size {
+        if expected_h != hidden_size {
+            return Err(format!(
+                "GLP hidden_size mismatch: metadata says {expected_h}, tensors have {hidden_size}"
+            ));
+        }
+    }
+
+    // Align data section start
+    let rem = cur.pos % alignment;
+    let data_start = if rem == 0 {
+        cur.pos
+    } else {
+        cur.pos
+            .checked_add(alignment - rem)
+            .ok_or_else(|| "GGUF data alignment overflow".to_string())?
+    };
+    if data_start > raw.len() {
+        return Err("GGUF tensor data alignment exceeds buffer length".into());
+    }
+    let data_byte_length = raw.len() - data_start;
+
+    // Validate in-bounds and non-overlapping spans
+    let mut spans: Vec<(usize, usize, &str)> = Vec::with_capacity(raw_tensors.len());
+    for t in &raw_tensors {
+        let end = t
+            .offset
+            .checked_add(t.byte_length)
+            .ok_or_else(|| format!("GGUF tensor span overflow for \"{}\"", t.name))?;
+        if end > data_byte_length {
+            return Err(format!(
+                "GGUF tensor \"{}\" span [{}, {}) exceeds data section ({data_byte_length} bytes)",
+                t.name, t.offset, end
+            ));
+        }
+        spans.push((t.offset, end, t.name.as_str()));
+    }
+    spans.sort_by_key(|s| s.0);
+    for win in spans.windows(2) {
+        if win[1].0 < win[0].1 {
+            return Err(format!(
+                "Overlapping GGUF tensor spans between \"{}\" and \"{}\"",
+                win[0].2, win[1].2
+            ));
+        }
+    }
+
+    // Validate every F32 value is finite and each vector has unit L2 norm (|norm - 1.0| <= 1e-3)
+    for t in &raw_tensors {
+        let abs_start = data_start + t.offset;
+        let abs_end = abs_start + t.byte_length;
+        let bytes = &raw[abs_start..abs_end];
+        let mut sum_sq: f64 = 0.0;
+        for chunk in bytes.chunks_exact(4) {
+            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !val.is_finite() {
+                return Err(format!(
+                    "Non-finite F32 value in GLP tensor \"{}\"",
+                    t.name
+                ));
+            }
+            let vf = val as f64;
+            sum_sq += vf * vf;
+        }
+        let norm = sum_sq.sqrt();
+        if (norm - 1.0).abs() > 1e-3 {
+            return Err(format!(
+                "GLP tensor \"{}\" L2 norm {norm:.6} is not unit length (expected 1.0 +/- 1e-3)",
+                t.name
+            ));
+        }
+    }
+
+    // Sort indices by ascending layer index
+    let mut sorted_order: Vec<usize> = (0..raw_tensors.len()).collect();
+    sorted_order.sort_by_key(|&i| raw_tensors[i].layer_idx);
+    let layer_indices: Vec<u32> = sorted_order
+        .iter()
+        .map(|&i| raw_tensors[i].layer_idx)
+        .collect();
+
+    // Verify glp.layer_ids_zero_based exact set match if present
+    if let Some(layer_ids_kv) = kv_map.get("glp.layer_ids_zero_based") {
+        let mut declared_ids: Vec<u32> = match layer_ids_kv {
+            GgufValue::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err("glp.layer_ids_zero_based cannot be empty".into());
+                }
+                let mut out = Vec::new();
+                for tok in trimmed.split(',') {
+                    let id = parse_strict_u32(tok.trim()).ok_or_else(|| {
+                        format!("Invalid layer ID \"{}\" in glp.layer_ids_zero_based", tok.trim())
+                    })?;
+                    out.push(id);
+                }
+                out
+            }
+            GgufValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let id = item.as_u32().ok_or_else(|| {
+                        "Invalid integer element in glp.layer_ids_zero_based array".to_string()
+                    })?;
+                    out.push(id);
+                }
+                out
+            }
+            _ => {
+                return Err("glp.layer_ids_zero_based must be a string or integer array".into());
+            }
+        };
+        let unique_count: HashSet<u32> = declared_ids.iter().copied().collect();
+        if unique_count.len() != declared_ids.len() {
+            return Err("glp.layer_ids_zero_based contains duplicate layer IDs".into());
+        }
+        declared_ids.sort_unstable();
+        if declared_ids != layer_indices {
+            return Err(format!(
+                "glp.layer_ids_zero_based ({declared_ids:?}) does not match tensor layers ({layer_indices:?})"
+            ));
+        }
+    }
+
+    // Compute canonical SHA-256 over raw F32 tensor bytes in ascending layer index order
+    let mut hasher = Sha256::new();
+    for &idx in &sorted_order {
+        let t = &raw_tensors[idx];
+        let abs_start = data_start + t.offset;
+        let abs_end = abs_start + t.byte_length;
+        hasher.update(&raw[abs_start..abs_end]);
+    }
+    let computed_content_sha256 = hex::encode(hasher.finalize());
+
+    if let Some(ref expected) = declared_content_sha256 {
+        if *expected != computed_content_sha256 {
+            return Err(format!(
+                "GLP content_sha256 mismatch: expected {expected}, got {computed_content_sha256}"
+            ));
+        }
+    }
+
+    let layer_range = format_glp_layer_range(&layer_indices);
+    let layers: Vec<String> = layer_indices.iter().map(|l| format!("L{l}")).collect();
+
+    let tensors: Vec<SafetensorsTensorInfo> = raw_tensors
+        .into_iter()
+        .map(|t| SafetensorsTensorInfo {
+            name: t.name,
+            dtype: "F32".to_string(),
+            shape: t.shape,
+            data_offsets: [t.offset, t.offset + t.byte_length],
+            byte_length: t.byte_length,
+        })
+        .collect();
+
+    let glp = ParsedGlpMetadata {
+        spec_version,
+        mode,
+        hook_point,
+        alpha_default,
+        rank,
+        hidden_size,
+        base_model,
+        base_revision,
+        author,
+        license,
+        name,
+        description,
+        layer_indices,
+        layer_range,
+        content_sha256: declared_content_sha256,
+        computed_content_sha256,
+    };
+
+    Ok(ParsedSafetensorsHeader {
+        header_byte_length: data_start,
+        data_byte_length,
+        total_byte_length: raw.len(),
+        metadata,
+        tensors,
+        layers,
+        format: WeightPatchFormat::GlpGguf,
+        rank1_layers: Vec::new(),
+        container: "gguf".to_string(),
+        glp: Some(glp),
     })
 }
 
@@ -563,17 +1412,48 @@ pub fn dequantize_q4_nibble_vector(packed: &[u8], scale: f32) -> Vec<f32> {
     out
 }
 
-/// Decode a raw (safetensors) or zlib-compressed patch payload and inspect its
-/// header, SHA-256 digests, and QR eligibility.
+/// Decode a raw (safetensors or Weightless GLP GGUF v3) or zlib-compressed patch
+/// payload and inspect its header, SHA-256 digests, and QR eligibility.
 pub fn inspect_weight_patch_bytes(input_bytes: &[u8]) -> Result<InspectedWeightPatch, String> {
-    let (safetensors_bytes, zlib_bytes) = if is_zlib_header(input_bytes) {
-        if input_bytes.len() > MAX_PATCH_ZLIB_BYTES {
+    let (safetensors_bytes, zlib_bytes, header) = if is_zlib_header(input_bytes) {
+        if input_bytes.len() > MAX_GLP_PATCH_ZLIB_BYTES {
             return Err(format!(
-                "Compressed patch exceeds max {MAX_PATCH_ZLIB_BYTES} bytes"
+                "Compressed patch exceeds max {MAX_GLP_PATCH_ZLIB_BYTES} bytes"
             ));
         }
-        let raw = zlib_decompress(input_bytes, MAX_PATCH_RAW_BYTES)?;
-        (raw, input_bytes.to_vec())
+        let raw = zlib_decompress(input_bytes, MAX_GLP_PATCH_RAW_BYTES)?;
+        if is_gguf_header(&raw) {
+            let header = parse_glp_gguf_header(&raw)?;
+            (raw, input_bytes.to_vec(), header)
+        } else {
+            if input_bytes.len() > MAX_PATCH_ZLIB_BYTES {
+                return Err(format!(
+                    "Compressed patch exceeds max {MAX_PATCH_ZLIB_BYTES} bytes"
+                ));
+            }
+            if raw.len() > MAX_PATCH_RAW_BYTES {
+                return Err(format!(
+                    "Payload exceeds max size ({MAX_PATCH_RAW_BYTES} bytes)"
+                ));
+            }
+            let header = parse_safetensors_header(&raw)?;
+            (raw, input_bytes.to_vec(), header)
+        }
+    } else if is_gguf_header(input_bytes) {
+        if input_bytes.len() > MAX_GLP_PATCH_RAW_BYTES {
+            return Err(format!(
+                "GLP GGUF patch exceeds max {MAX_GLP_PATCH_RAW_BYTES} bytes"
+            ));
+        }
+        let header = parse_glp_gguf_header(input_bytes)?;
+        let compressed = zlib_compress(input_bytes)?;
+        if compressed.len() > MAX_GLP_PATCH_ZLIB_BYTES {
+            return Err(format!(
+                "Compressed GLP GGUF patch ({} B) exceeds max {MAX_GLP_PATCH_ZLIB_BYTES} bytes",
+                compressed.len()
+            ));
+        }
+        (input_bytes.to_vec(), compressed, header)
     } else {
         if input_bytes.len() > MAX_PATCH_RAW_BYTES {
             return Err(format!(
@@ -587,10 +1467,10 @@ pub fn inspect_weight_patch_bytes(input_bytes: &[u8]) -> Result<InspectedWeightP
                 compressed.len()
             ));
         }
-        (input_bytes.to_vec(), compressed)
+        let header = parse_safetensors_header(input_bytes)?;
+        (input_bytes.to_vec(), compressed, header)
     };
 
-    let header = parse_safetensors_header(&safetensors_bytes)?;
     let raw_digest = sha256_hex(&safetensors_bytes);
     let zlib_digest = sha256_hex(&zlib_bytes);
     let qr_ready = zlib_bytes.len() <= MAX_QR_BINARY_BYTES;
@@ -635,12 +1515,17 @@ pub fn build_weight_patch_event_template(
 
     let inspected = inspect_weight_patch_bytes(source_bytes)?;
     let payload_base64 = bytes_to_base64(&inspected.zlib_bytes);
+    let encoding = if inspected.header.glp.is_some() {
+        GLP_GGUF_ENCODING
+    } else {
+        PATCH_ENCODING
+    };
 
     let mut tags: Vec<Vec<String>> = vec![
         vec!["title".into(), title.to_string()],
         vec!["base".into(), base_model_id.to_string()],
         vec!["format".into(), inspected.header.format.as_str().to_string()],
-        vec!["encoding".into(), PATCH_ENCODING.to_string()],
+        vec!["encoding".into(), encoding.to_string()],
         vec!["sha256".into(), inspected.sha256.clone()],
         vec!["zsha256".into(), inspected.zlib_sha256.clone()],
         vec![
@@ -649,6 +1534,24 @@ pub fn build_weight_patch_event_template(
         ],
         vec!["zsize".into(), inspected.zlib_bytes.len().to_string()],
     ];
+
+    if let Some(ref glp) = inspected.header.glp {
+        tags.push(vec!["glp_version".into(), glp.spec_version.to_string()]);
+        if let Some(ref hook) = glp.hook_point {
+            tags.push(vec!["glp_hook".into(), hook.clone()]);
+        }
+        if let Some(alpha) = glp.alpha_default {
+            tags.push(vec!["glp_alpha".into(), alpha.to_string()]);
+        }
+        tags.push(vec!["glp_hidden".into(), glp.hidden_size.to_string()]);
+        if !glp.layer_range.is_empty() {
+            tags.push(vec!["glp_layers".into(), glp.layer_range.clone()]);
+        }
+        tags.push(vec![
+            "glp_content_sha256".into(),
+            glp.computed_content_sha256.clone(),
+        ]);
+    }
 
     if let Some(raw_hash) = input.base_info_hash_hex.as_deref() {
         if !raw_hash.is_empty() {
@@ -688,6 +1591,10 @@ pub fn build_weight_patch_event_template(
     };
     push_t("weight-patch".into());
     push_t(inspected.header.format.as_str().to_string());
+    if inspected.header.glp.is_some() {
+        push_t("weightless".into());
+        push_t("steering".into());
+    }
     if inspected.qr_ready {
         push_t("qr-ready".into());
     }
@@ -760,12 +1667,19 @@ pub fn parse_weight_patch_event_with_opts(
     let base_model_id = tag_val("base").filter(|s| !s.is_empty())?.to_string();
     let encoding = tag_val("encoding")?;
     let sha = tag_val("sha256")?.to_ascii_lowercase();
-    if encoding != PATCH_ENCODING || !is_hex_lower_len(&sha, 64) {
+    let (max_zlib_bytes, max_raw_bytes) = if encoding == PATCH_ENCODING {
+        (MAX_PATCH_ZLIB_BYTES, MAX_PATCH_RAW_BYTES)
+    } else if encoding == GLP_GGUF_ENCODING {
+        (MAX_GLP_PATCH_ZLIB_BYTES, MAX_GLP_PATCH_RAW_BYTES)
+    } else {
+        return None;
+    };
+    if !is_hex_lower_len(&sha, 64) {
         return None;
     }
 
     let zlib_bytes = base64_to_bytes(&event.content).ok()?;
-    if zlib_bytes.is_empty() || zlib_bytes.len() > MAX_PATCH_ZLIB_BYTES {
+    if zlib_bytes.is_empty() || zlib_bytes.len() > max_zlib_bytes {
         return None;
     }
     if !is_zlib_header(&zlib_bytes) {
@@ -774,7 +1688,7 @@ pub fn parse_weight_patch_event_with_opts(
 
     let raw_size = tag_val("size")
         .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0 && n <= MAX_PATCH_RAW_BYTES)
+        .filter(|&n| n > 0 && n <= max_raw_bytes)
         .unwrap_or(0);
 
     let zlib_sha256 = tag_val("zsha256")
@@ -789,7 +1703,31 @@ pub fn parse_weight_patch_event_with_opts(
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| is_hex_lower_len(s, 64));
 
-    let format = WeightPatchFormat::from_str_lossy(tag_val("format").unwrap_or("safetensors"));
+    let default_format = if encoding == GLP_GGUF_ENCODING {
+        "glp-gguf"
+    } else {
+        "safetensors"
+    };
+    let format = WeightPatchFormat::from_str_lossy(tag_val("format").unwrap_or(default_format));
+
+    let glp_version = tag_val("glp_version")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&v| (1..=3).contains(&v));
+    let glp_hook = tag_val("glp_hook")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let glp_alpha = tag_val("glp_alpha")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|a| a.is_finite() && (0.0..=8.0).contains(a));
+    let glp_hidden = tag_val("glp_hidden")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let glp_layers = tag_val("glp_layers")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let glp_content_sha256 = tag_val("glp_content_sha256")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| is_hex_lower_len(s, 64));
 
     let layers: Vec<String> = event
         .tags
@@ -835,15 +1773,34 @@ pub fn parse_weight_patch_event_with_opts(
         summary,
         tags,
         payload_base64,
+        glp_version,
+        glp_hook,
+        glp_alpha,
+        glp_hidden,
+        glp_layers,
+        glp_content_sha256,
     })
 }
 
 /// Full verification of a parsed kind-2006 event: checks optional compressed
-/// SHA-256, decompresses zlib (bounded by `MAX_PATCH_RAW_BYTES`), verifies raw
-/// SHA-256 against the signed tag, and parses the safetensors header.
+/// SHA-256, decompresses zlib (bounded by `MAX_PATCH_RAW_BYTES` for safetensors
+/// or `MAX_GLP_PATCH_RAW_BYTES` for GLP GGUF), verifies raw SHA-256 against the
+/// signed tag, and parses/validates the container header.
 pub fn decode_and_verify_weight_patch(
     parsed: &ParsedWeightPatchEvent,
 ) -> Result<VerifiedWeightPatch, String> {
+    let is_glp = if parsed.encoding == GLP_GGUF_ENCODING {
+        true
+    } else if parsed.encoding == PATCH_ENCODING {
+        false
+    } else {
+        return Err(format!("Unsupported patch encoding \"{}\"", parsed.encoding));
+    };
+    let max_raw_bytes = if is_glp {
+        MAX_GLP_PATCH_RAW_BYTES
+    } else {
+        MAX_PATCH_RAW_BYTES
+    };
     let zlib_bytes = base64_to_bytes(&parsed.payload_base64)?;
     if let Some(expected_z) = &parsed.zlib_sha256 {
         let z_digest = sha256_hex(&zlib_bytes);
@@ -853,15 +1810,29 @@ pub fn decode_and_verify_weight_patch(
             ));
         }
     }
-    let safetensors_bytes = zlib_decompress(&zlib_bytes, MAX_PATCH_RAW_BYTES)?;
+    let safetensors_bytes = zlib_decompress(&zlib_bytes, max_raw_bytes)?;
     let raw_digest = sha256_hex(&safetensors_bytes);
     if raw_digest != parsed.sha256 {
+        let label = if is_glp { "GLP GGUF" } else { "Safetensors" };
         return Err(format!(
-            "Safetensors SHA-256 mismatch: expected {}, got {raw_digest}",
+            "{label} SHA-256 mismatch: expected {}, got {raw_digest}",
             parsed.sha256
         ));
     }
-    let header = parse_safetensors_header(&safetensors_bytes)?;
+    let header = if is_glp {
+        let h = parse_glp_gguf_header(&safetensors_bytes)?;
+        if let (Some(expected_csha), Some(glp)) = (&parsed.glp_content_sha256, &h.glp) {
+            if glp.computed_content_sha256 != *expected_csha {
+                return Err(format!(
+                    "GLP content_sha256 tag mismatch: expected {expected_csha}, got {}",
+                    glp.computed_content_sha256
+                ));
+            }
+        }
+        h
+    } else {
+        parse_safetensors_header(&safetensors_bytes)?
+    };
     Ok(VerifiedWeightPatch {
         safetensors_bytes,
         zlib_bytes,
