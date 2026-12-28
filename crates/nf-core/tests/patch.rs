@@ -537,8 +537,8 @@ fn build_synthetic_glp_gguf(
 #[test]
 fn glp_constants_and_all_kv_types_and_layer_naming_conventions() {
     assert_eq!(GLP_GGUF_ENCODING, "gguf+zlib+base64");
-    assert_eq!(MAX_GLP_PATCH_ZLIB_BYTES, 1024 * 1024);
-    assert_eq!(MAX_GLP_PATCH_RAW_BYTES, 1536 * 1024);
+    assert_eq!(MAX_GLP_PATCH_ZLIB_BYTES, 1408 * 1024);
+    assert_eq!(MAX_GLP_PATCH_RAW_BYTES, 2 * 1024 * 1024);
     assert_eq!(WeightPatchFormat::GlpGguf.as_str(), "glp-gguf");
     assert_eq!(
         WeightPatchFormat::from_str_lossy("glp-gguf"),

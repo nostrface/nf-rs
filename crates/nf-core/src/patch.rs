@@ -31,11 +31,11 @@ pub const MAX_PATCH_ZLIB_BYTES: usize = 64 * 1024;
 /// Max uncompressed safetensors size (512 KiB zip-bomb safety cap).
 pub const MAX_PATCH_RAW_BYTES: usize = 512 * 1024;
 
-/// Max zlib-compressed payload size allowed in a kind-2006 Weightless GLP GGUF event (1 MiB).
-pub const MAX_GLP_PATCH_ZLIB_BYTES: usize = 1024 * 1024;
+/// Max zlib-compressed payload size allowed in a kind-2006 Weightless GLP GGUF event (1.375 MiB; fits inside 2 MiB relay frame after base64).
+pub const MAX_GLP_PATCH_ZLIB_BYTES: usize = 1408 * 1024;
 
-/// Max uncompressed Weightless GLP GGUF size (1.5 MiB zip-bomb safety cap).
-pub const MAX_GLP_PATCH_RAW_BYTES: usize = 1536 * 1024;
+/// Max uncompressed Weightless GLP GGUF size (2 MiB zip-bomb safety cap).
+pub const MAX_GLP_PATCH_RAW_BYTES: usize = 2 * 1024 * 1024;
 
 /// Max binary payload capacity of a single Version-40 ECC-L QR code.
 pub const MAX_QR_BINARY_BYTES: usize = 2953;

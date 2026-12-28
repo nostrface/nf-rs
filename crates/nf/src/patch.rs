@@ -20,8 +20,21 @@ use nf_core::patch::{
 use crate::args::{flag, flag_all, has_flag, ParsedArgs};
 use crate::bech32::{decode_secret_key, encode_npub};
 use crate::cli::{resolve_relays, Res};
+use crate::pledge::default_config_path;
 use crate::relay::RelayTransport;
 use crate::util::{env_nsec, write_json_pretty};
+
+fn load_saved_nkey() -> Option<String> {
+    let cfg_path = default_config_path(None);
+    let nkey_path = cfg_path.parent()?.join("nkey");
+    let raw = fs::read_to_string(nkey_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 const PATCH_RELAY_TIMEOUT_MS: u64 = 15_000;
 
@@ -114,7 +127,7 @@ pub fn run_patch(
                     tags: flag_all(args, "tag"),
                     dry_run: has_flag(args, "dry-run"),
                     relays,
-                    nsec: flag(args, "nsec").or_else(env_nsec),
+                    nsec: flag(args, "nsec").or_else(env_nsec).or_else(load_saved_nkey),
                 },
                 transport,
                 out,
@@ -372,7 +385,10 @@ pub fn run_patch_publish(
     }
 
     let Some(nsec) = opts.nsec.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return Err("patch publish: --nsec nsec1... or NF_NSEC env is required".into());
+        return Err(
+            "patch publish: Nostr key required (--nsec nsec1..., NF_NSEC env, or ~/.config/nostrface/nkey via `nf ui`)"
+                .into(),
+        );
     };
     if opts.relays.is_empty() {
         return Err("patch publish: --relays ws://... or NF_RELAYS env is required".into());
