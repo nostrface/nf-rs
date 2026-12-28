@@ -19,6 +19,7 @@ use nf::torznab::{handle_api_request, TorznabItem};
 struct MockTransport {
     events: Vec<nf_core::event::Event>,
     publishes: Mutex<Vec<nf_core::event::Event>>,
+    queries: Mutex<Vec<Value>>,
 }
 
 impl MockTransport {
@@ -27,12 +28,17 @@ impl MockTransport {
             .iter()
             .map(|v| serde_json::from_value(v.clone()).expect("event json"))
             .collect();
-        MockTransport { events: evs, publishes: Mutex::new(Vec::new()) }
+        MockTransport {
+            events: evs,
+            publishes: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+        }
     }
 }
 
 impl RelayTransport for MockTransport {
-    fn query(&self, _relays: &[String], _timeout_ms: u64, _filter: &Value) -> Result<Vec<nf_core::event::Event>, String> {
+    fn query(&self, _relays: &[String], _timeout_ms: u64, filter: &Value) -> Result<Vec<nf_core::event::Event>, String> {
+        self.queries.lock().unwrap().push(filter.clone());
         Ok(self.events.clone())
     }
     fn publish(&self, _relays: &[String], _timeout_ms: u64, event: &nf_core::event::Event) -> Result<PublishJson, String> {
@@ -207,6 +213,35 @@ fn torznab_caps_json_shape_stays_unchanged() {
     assert_eq!(status, 200);
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["ok"], true);
-    assert!(v["caps"]["search"] == json!(["q"]));
-    assert!(v["caps"]["tvsearch"] == json!(["q"]));
+    assert_eq!(v["caps"]["search"], json!(["q"]));
+    assert_eq!(v["caps"]["tvsearch"], json!(["q"]));
+}
+
+#[test]
+fn social_resolve_model_event_filters_by_d_tag() {
+    let t = MockTransport::with_models(vec![make_model_event(
+        "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        "Qwen4 35B MLX",
+        1000,
+    )]);
+    let (code, out) = run(
+        &[
+            "seed-status",
+            "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+            "--nsec",
+            &fake_nsec(),
+            "--relays",
+            "ws://127.0.0.1:1",
+        ],
+        &t,
+    );
+    assert_eq!(code, 0, "exit 0: {out}");
+    let queries = t.queries.lock().unwrap();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(
+        queries[0]["#d"],
+        json!(["mlx-community/Qwen4-35B-A3B-oQ4e-mtp"]),
+        "resolve_model_event must filter by #d so older models are returned: {:?}",
+        queries[0]
+    );
 }

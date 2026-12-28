@@ -17,16 +17,42 @@ pub fn resolve_model_event(
     if relays.is_empty() {
         return Err("no relays configured (use --relay or --relays)".into());
     }
-    let mut events = query_model_events(transport, relays, json!({}), 8_000)?;
+    let target_lower = model_id.trim().to_ascii_lowercase();
+    let by_oap = nf_core::oap::is_valid_oap_content_id(&target_lower);
+    let filter = if by_oap {
+        json!({"#i": [&target_lower]})
+    } else {
+        json!({"#d": [model_id]})
+    };
+    let mut events = query_model_events(transport, relays, filter, 15_000)?;
     let mut best_idx: Option<usize> = None;
     for (i, ev) in events.iter().enumerate() {
-        if ev.model_id != model_id {
+        let matched = if by_oap {
+            ev.oap_content_id
+                .as_deref()
+                .map(|id| id.eq_ignore_ascii_case(&target_lower))
+                .unwrap_or(false)
+        } else {
+            ev.model_id == model_id
+        };
+        if !matched {
             continue;
         }
-        if best_idx
-            .map(|b| ev.event.created_at > events[b].event.created_at)
-            .unwrap_or(true)
-        {
+        let better = match best_idx {
+            None => true,
+            Some(b) => {
+                let cur_official = ev
+                    .event
+                    .pubkey
+                    .eq_ignore_ascii_case(crate::download::OFFICIAL_NOSTRFACE_PUBKEY);
+                let best_official = events[b]
+                    .event
+                    .pubkey
+                    .eq_ignore_ascii_case(crate::download::OFFICIAL_NOSTRFACE_PUBKEY);
+                (cur_official, ev.event.created_at) > (best_official, events[b].event.created_at)
+            }
+        };
+        if better {
             best_idx = Some(i);
         }
     }

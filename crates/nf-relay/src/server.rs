@@ -806,12 +806,9 @@ async fn handle_nip01_text(
                 return;
             }
 
-            // Abort any previous in-flight REQ query for this same `sub_id` before starting a new one.
-            if let Some((_, prev_handle)) = inflight_reqs.lock().unwrap().remove(sub_id) {
-                prev_handle.abort();
-            }
-
-            // Enforce per-connection and global concurrency limits on in-flight REQ queries.
+            // Enforce per-connection and global concurrency limits BEFORE aborting any
+            // previous in-flight REQ for `sub_id`, so a rate-limited REQ never cancels an
+            // already-accepted query before it can emit EOSE.
             let Ok(conn_permit) = conn_req_sem.clone().try_acquire_owned() else {
                 let _ = out_tx
                     .send(r#"["NOTICE","rate-limited: too many concurrent queries"]"#.into())
@@ -824,6 +821,12 @@ async fn handle_nip01_text(
                     .await;
                 return;
             };
+
+            // Abort any previous in-flight REQ query for this same `sub_id` now that the
+            // replacement query has been admitted.
+            if let Some((_, prev_handle)) = inflight_reqs.lock().unwrap().remove(sub_id) {
+                prev_handle.abort();
+            }
 
             let gen_id = req_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let st = state.clone();
