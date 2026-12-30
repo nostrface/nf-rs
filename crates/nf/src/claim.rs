@@ -1,7 +1,8 @@
 //! Zero-friction Lab Claim (`nf claim <org>`) — generates or loads a local
-//! Publisher Key at `~/.config/nostrface/publisher.key` (chmod 0600) and
-//! prints the Lab ID + exact Hugging Face README verification snippet without
-//! exposing `nsec` or requiring browser wallet extensions.
+//! Publisher Key at `~/.config/nostrface/nkey` (falling back to existing
+//! `publisher.key`, chmod 0600) and prints the Lab ID + exact Hugging Face
+//! README verification snippet without exposing `nsec` or requiring browser
+//! wallet extensions.
 
 use std::fs;
 use std::io::Write;
@@ -14,7 +15,6 @@ use crate::bech32::{decode_secret_key, encode_npub, encode_nsec};
 use crate::cli::Res;
 use crate::util::write_json_pretty;
 
-const DEFAULT_KEY_NAME: &str = "publisher.key";
 const HF_HOST: &str = "huggingface.co";
 const NF_HOST: &str = "nostrface.co";
 
@@ -39,18 +39,7 @@ pub fn resolve_publisher_key_path(explicit: Option<&str>) -> Res<PathBuf> {
             return Ok(PathBuf::from(trimmed));
         }
     }
-    if let Ok(cfg) = std::env::var("NF_CONFIG_DIR") {
-        let trimmed = cfg.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed).join(DEFAULT_KEY_NAME));
-        }
-    }
-    let home = crate::util::user_home_dir()
-        .ok_or_else(|| "claim: could not determine home directory; pass --key-file <path>".to_string())?;
-    Ok(home
-        .join(".config")
-        .join("nostrface")
-        .join(DEFAULT_KEY_NAME))
+    Ok(crate::key::resolve_default_identity_key_path())
 }
 
 pub fn load_or_create_publisher_key(key_path: &Path) -> Res<([u8; 32], bool)> {

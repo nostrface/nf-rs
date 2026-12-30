@@ -213,14 +213,17 @@ fn report_cli_invalid_type_exit1() {
 
 // ---- item 6: social command without --nsec/NF_NSEC exits 1 ----
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn social_missing_nsec_exit1() {
-    // Env vars are removed inside this single test to stay race-free
-    // (this file is its own test binary, so other test files are unaffected).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("NF_NSEC");
     std::env::remove_var("OW_NSEC");
+    std::env::set_var("NF_NO_SAVED_KEY", "1");
     let t = MockTransport::with_models(vec![make_model_event("org/test-model", "Test Model", 1000)]);
     let (code, out) = run(&["comment", "org/test-model", "--content", "hi", "--relays", "ws://127.0.0.1:1"], &t);
+    std::env::remove_var("NF_NO_SAVED_KEY");
     assert_eq!(code, 1);
     assert!(
         out.contains("comment: --nsec nsec1... or NF_NSEC env is required"),
@@ -410,10 +413,13 @@ fn torznab_search_xml_attrs() {
 
 #[test]
 fn scrape_publish_requires_nsec_exit1() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("NF_NSEC");
     std::env::remove_var("OW_NSEC");
+    std::env::set_var("NF_NO_SAVED_KEY", "1");
     let t = MockTransport::empty();
     let (code, out) = run(&["scrape", "--all", "--publish", "--relays", "ws://127.0.0.1:1"], &t);
+    std::env::remove_var("NF_NO_SAVED_KEY");
     assert_eq!(code, 1);
     assert!(
         out.contains("scrape: --publish requires --nsec nsec1... or NF_NSEC env"),

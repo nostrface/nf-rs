@@ -9,10 +9,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::bech32::decode_secret_key;
 use crate::cli::Res;
 use crate::relay::RelayTransport;
-use crate::util::{env_nsec, env_relays, write_json_pretty};
+use crate::util::{env_relays, write_json_pretty};
 
 pub const SIXTYFIVE29_REGISTRY_BASE: &str =
     "https://raw.githubusercontent.com/6529-Collections/6529-ai/main/pins/registry";
@@ -612,12 +611,14 @@ fn run_import_6529(
     if relays.is_empty() {
         return Err("import 6529: --relays ws://... or NF_RELAYS env is required".into());
     }
-    let nsec = input.nsec.clone().or_else(env_nsec);
-    if !input.dry_run && nsec.is_none() {
-        return Err(
-            "import 6529: --nsec nsec1... or NF_NSEC env is required (or pass --dry-run)".into(),
-        );
-    }
+    let resolved_key = if !input.dry_run {
+        let k = crate::key::resolve_nsec(input.nsec.as_deref(), None)
+            .map_err(|e| format!("import 6529: {e}"))?
+            .ok_or_else(|| crate::key::missing_key_error("import 6529"))?;
+        Some(k)
+    } else {
+        None
+    };
 
     let pins = fetch_6529_pins(
         input.url.as_deref(),
@@ -656,8 +657,10 @@ fn run_import_6529(
         return Ok(0);
     }
 
-    let secret = decode_secret_key(nsec.as_deref().unwrap())
-        .map_err(|e| format!("import 6529: {e}"))?;
+    let secret = resolved_key
+        .as_ref()
+        .ok_or_else(|| crate::key::missing_key_error("import 6529"))?
+        .secret;
     let mut published = 0u64;
     let mut skipped_existing = 0u64;
     let mut errors: Vec<Value> = Vec::new();
@@ -850,16 +853,10 @@ pub fn run_import(
         return Ok(0);
     }
 
-    // Real run: require nsec + relays (import.ts:607-613)
-    let nsec = input.nsec.clone().or_else(env_nsec);
-    let nsec = match nsec {
-        Some(n) => n,
-        None => {
-            return Err(
-                "import: --nsec nsec1... or OW_NSEC env is required (or pass --dry-run)".into(),
-            )
-        }
-    };
+    // Real run: require signing key + relays (import.ts:607-613)
+    let key = crate::key::resolve_nsec(input.nsec.as_deref(), None)
+        .map_err(|e| format!("import: {e}"))?
+        .ok_or_else(|| crate::key::missing_key_error("import"))?;
     let relays = if !input.relays.is_empty() {
         input.relays.clone()
     } else {
@@ -870,7 +867,7 @@ pub fn run_import(
             "import: --relays ws://... or OW_RELAYS env is required (or pass --dry-run)".into(),
         );
     }
-    let secret = decode_secret_key(&nsec).map_err(|e| format!("import: {e}"))?;
+    let secret = key.secret;
 
     // Deduplicate against infohashes already stored on the relay
     let mut existing_hashes: Vec<String> = Vec::new();

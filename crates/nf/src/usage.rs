@@ -28,6 +28,8 @@ pub fn usage() -> String {
         "  verify                 Verify downloaded files against a Nostr event",
         "",
         "Publish & Patch:",
+        "  login                  Link browser Nostr key (or headless auto-gen)",
+        "  key [subcmd]           Show, login, generate, import, or clear key",
         "  publish <dir>          Hash, create .torrent, and publish to Nostr",
         "  claim <org>            Create/load publisher key & HF verify snippet",
         "  profile                Configure Nostr identity, Zaps & Monero Xaps",
@@ -85,7 +87,8 @@ Options:
   --slice <id>             Pull a single shard slice (e.g. s00)
   --revision, --rev <sha>  Pin a specific revision or commit SHA
   --publish                Publish catalog event after upstream fallback
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC env)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --no-upstream            Disable Hugging Face upstream fallback
   --hf-mirrors <urls>      Comma-separated Hugging Face mirror URLs
   --author <npub>          Restrict to trusted author (repeatable)
@@ -221,7 +224,8 @@ Usage:
 Options:
   --id <org/model>         Catalog model ID to seed (required)
   --publish                Publish Nostr event if not yet indexed
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC env)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --torrent <file>         Use an existing .torrent file
   --name <name>            Override torrent root name
   --piece-length <n>       Power-of-two piece length >= 16384
@@ -276,7 +280,8 @@ Usage:
 Options:
   --cache-dir <path>       Hugging Face hub cache path
   --publish                Publish missing catalog entries to Nostr
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC env)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --dry-run                Scan cache and report without seeding
   --filter <substr>        Only seed repos containing substring
   --type <kind>            Filter by model or dataset
@@ -303,7 +308,8 @@ Options:
   --no-seeding             Mark status as no longer seeding
   --slice <id>             Slice ID being seeded (repeatable)
   --content <text>         Optional status note
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC env)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --relay, --relays <url>  Nostr relay URL(s), comma-separated
 
 Examples:
@@ -406,7 +412,8 @@ Options:
   --tracker <url>          Tracker URL (repeatable)
   --no-default-trackers    Omit built-in public trackers
   --out <dir>              Write .torrent and event JSON to directory
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC env)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --relay, --relays <url>  Nostr relay URL(s), comma-separated
 
 Examples:
@@ -422,7 +429,7 @@ Usage:
 
 Options:
   --space <org/space>      Verify via a Hugging Face Space instead
-  --key-file <path>        Publisher key path (default: publisher.key)
+  --key-file <path>        Key path (default: nkey or publisher.key)
   --verify                 Trigger live verification on nostrface.co
 
 Examples:
@@ -444,8 +451,9 @@ Options:
   --xmr <addr>             Monero mainnet address (kind:10133 + kind:0)
   --website <https://...>  Website URL (must start with https://)
   --picture <https://...>  Avatar image URL (must start with https://)
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / OW_NSEC env)
-  --key-file <path>        Publisher key file (default: publisher.key)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
+  --key-file <path>        Key file (default: nkey or publisher.key)
   --relay, --relays <url>  Nostr relay URL(s), comma-separated
   --json                   Output structured JSON
 
@@ -474,7 +482,8 @@ Options:
   --zlib                   Export compressed .zlib payload
   --dry-run                Preview publish or apply without writing
   --limit <n>              Max results (for list)
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC env)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --relay, --relays <url>  Nostr relay URL(s), comma-separated
 
 Examples:
@@ -490,7 +499,8 @@ Usage:
 
 Options:
   --content <text>         Comment body text (required)
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC env)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --relay, --relays <url>  Nostr relay URL(s), comma-separated
 
 Examples:
@@ -506,7 +516,8 @@ Usage:
 Options:
   --type <reason>          spam|mislabeled|malware|scam|other (required)
   --content <text>         Additional details for the report
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC env)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --relay, --relays <url>  Nostr relay URL(s), comma-separated
 
 Examples:
@@ -530,7 +541,8 @@ Options:
   --force                  Re-publish entries already in catalog
   --file <path>            Import from a local snapshot file
   --url <url>              Override source feed URL
-  --nsec <nsec1...>        Nostr signing key (or NF_NSEC env)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --relay, --relays <url>  Nostr relay URL(s), comma-separated
 
 Examples:
@@ -550,7 +562,8 @@ Options:
   --no-default-trackers    Omit built-in public trackers
   --timeout <dur>          Per-tracker timeout (default: 8s)
   --publish                Publish updated health counts to Nostr
-  --nsec <nsec1...>        Nostr signing key (required with --publish)
+  --nsec <nsec1...>        Nostr signing key (or NF_NSEC / saved nkey)
+  --nsec-file <path>       Read Nostr signing key from file
   --revision <sha>         Pin a specific revision
   --relay, --relays <url>  Nostr relay URL(s), comma-separated
 
@@ -651,6 +664,45 @@ Options:
 Examples:
   nf relay --sync
   nf relay --host 0.0.0.0 --port 7284 --sync",
+        ),
+        "login" => Some(
+            "\
+nf login — Link browser Nostr key to local CLI (~/.config/nostrface/nkey)
+
+Usage:
+  nf login [options]
+
+Options:
+  --origin <url>           Web app origin (default: https://nostrface.co)
+  --no-open                Print URL & code without launching browser
+
+Examples:
+  nf login
+  nf login --no-open
+  nf login --origin http://127.0.0.1:5173",
+        ),
+        "key" => Some(
+            "\
+nf key — Manage local Nostr signing key (~/.config/nostrface/nkey)
+
+Usage:
+  nf key [show] [--reveal]
+  nf key login [--origin <url>] [--no-open]
+  nf key generate [--force]
+  nf key import [--nsec-file <path>] [--force]
+  nf key clear
+
+Options:
+  --reveal                 Include secret nsec1... in show output
+  --nsec-file <path>       Read secret key from file (for show/import)
+  --force                  Overwrite existing ~/.config/nostrface/nkey
+  --origin <url>           Web app origin (for key login)
+  --no-open                Do not launch browser (for key login)
+
+Examples:
+  nf key show
+  nf key generate
+  nf key import --nsec-file ./backup.nsec --force",
         ),
         "wot" => Some(
             "\

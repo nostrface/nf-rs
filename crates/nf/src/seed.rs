@@ -610,6 +610,12 @@ pub fn run_seed_with_args(
                 .map(|a| crate::args::has_flag(a, "no-default-trackers"))
                 .unwrap_or(false);
             let explicit_nsec = args.and_then(|a| crate::args::flag(a, "nsec"));
+            let sk = crate::hf_fallback::resolve_auto_archive_secret_key_with_args(
+                explicit_nsec.as_deref(),
+                args,
+                "seed: --publish",
+            )?;
+            let resolved_nsec = crate::bech32::encode_nsec(&sk);
             let (_, _, ev_opt, _) = crate::hf_fallback::pack_and_optionally_publish_hf_dir(
                 &abs_dir,
                 &hf_imp,
@@ -617,7 +623,7 @@ pub fn run_seed_with_args(
                 &input.trackers,
                 no_default_trackers,
                 true,
-                explicit_nsec.as_deref(),
+                Some(&resolved_nsec),
                 transport,
             )?;
             let ev = ev_opt.ok_or_else(|| "seed: failed to sign kind-2003 event".to_string())?;

@@ -20,21 +20,8 @@ use nf_core::patch::{
 use crate::args::{flag, flag_all, has_flag, ParsedArgs};
 use crate::bech32::{decode_secret_key, encode_npub};
 use crate::cli::{resolve_relays, Res};
-use crate::pledge::default_config_path;
 use crate::relay::RelayTransport;
-use crate::util::{env_nsec, write_json_pretty};
-
-fn load_saved_nkey() -> Option<String> {
-    let cfg_path = default_config_path(None);
-    let nkey_path = cfg_path.parent()?.join("nkey");
-    let raw = fs::read_to_string(nkey_path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
+use crate::util::write_json_pretty;
 
 const PATCH_RELAY_TIMEOUT_MS: u64 = 15_000;
 
@@ -117,7 +104,18 @@ pub fn run_patch(
                 );
             };
             let base_model_id = flag(args, "base").or_else(|| flag(args, "id"));
-            run_patch_publish(
+            let dry_run = has_flag(args, "dry-run");
+            let nsec = if dry_run {
+                None
+            } else {
+                crate::key::resolve_nsec(
+                    flag(args, "nsec").as_deref(),
+                    flag(args, "nsec-file").as_deref(),
+                )
+                .map_err(|e| format!("patch publish: {e}"))?
+                .map(|k| k.nsec)
+            };
+            run_patch_publish_with_args(
                 PatchPublishOpts {
                     file: file.clone(),
                     base_model_id,
@@ -125,10 +123,11 @@ pub fn run_patch(
                     base_info_hash_hex: flag(args, "infohash").or_else(|| flag(args, "x")),
                     summary: flag(args, "summary").or_else(|| flag(args, "content")),
                     tags: flag_all(args, "tag"),
-                    dry_run: has_flag(args, "dry-run"),
+                    dry_run,
                     relays,
-                    nsec: flag(args, "nsec").or_else(env_nsec).or_else(load_saved_nkey),
+                    nsec,
                 },
+                Some(args),
                 transport,
                 out,
             )
@@ -319,6 +318,15 @@ pub fn run_patch_publish(
     transport: &dyn RelayTransport,
     out: &mut dyn Write,
 ) -> Res<i32> {
+    run_patch_publish_with_args(opts, None, transport, out)
+}
+
+fn run_patch_publish_with_args(
+    opts: PatchPublishOpts,
+    args: Option<&ParsedArgs>,
+    transport: &dyn RelayTransport,
+    out: &mut dyn Write,
+) -> Res<i32> {
     let resolved = resolve_path(&opts.file)?;
     let bytes = fs::read(&resolved)?;
     let inspected = inspect_weight_patch_bytes(&bytes)?;
@@ -384,17 +392,26 @@ pub fn run_patch_publish(
         return Ok(0);
     }
 
-    let Some(nsec) = opts.nsec.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return Err(
-            "patch publish: Nostr key required (--nsec nsec1..., NF_NSEC env, or ~/.config/nostrface/nkey via `nf ui`)"
-                .into(),
-        );
-    };
     if opts.relays.is_empty() {
         return Err("patch publish: --relays ws://... or NF_RELAYS env is required".into());
     }
 
-    let secret_key = decode_secret_key(nsec)?;
+    let secret_key = match opts.nsec.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(nsec) => decode_secret_key(nsec)?,
+        None => {
+            let empty_args = ParsedArgs {
+                positional: Vec::new(),
+                flags: Vec::new(),
+                extra: Vec::new(),
+            };
+            crate::key::require_signing_key(
+                args.unwrap_or(&empty_args),
+                "patch publish",
+                true,
+            )?
+            .secret
+        }
+    };
     let event = create_weight_patch_event(
         &WeightPatchInput {
             title: title.clone(),

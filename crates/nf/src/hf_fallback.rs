@@ -18,11 +18,10 @@ use nf_core::nip35::{
 use serde_json::{json, Value};
 
 use crate::args::{flag, has_flag, ParsedArgs};
-use crate::bech32::decode_secret_key;
 use crate::cli::Res;
-use crate::pledge::{default_config_path, sanitize_model_folder};
+use crate::pledge::sanitize_model_folder;
 use crate::relay::{query_model_events, RelayTransport};
-use crate::util::{env_nsec, trusted_authors, write_json_compact, write_json_pretty};
+use crate::util::{trusted_authors, write_json_compact, write_json_pretty};
 
 pub fn is_upstream_disabled(args: Option<&ParsedArgs>) -> bool {
     if let Some(a) = args {
@@ -759,27 +758,31 @@ pub fn download_and_verify_hf_non_lfs_file(
 }
 
 /// Resolve a Nostr secret key for `nf pull --publish`, `nf run --publish`, or `nf seed --publish`:
-/// explicit `--nsec` > `NF_NSEC`/`OW_NSEC` > saved `~/.config/nostrface/nkey`.
+/// explicit `--nsec` > `--nsec-file` > `NF_NSEC`/`OW_NSEC` > saved `nkey` > legacy `publisher.key`.
 pub fn resolve_auto_archive_secret_key(explicit_nsec: Option<&str>) -> Result<[u8; 32], String> {
-    if let Some(raw) = explicit_nsec.map(str::trim).filter(|s| !s.is_empty()) {
-        return decode_secret_key(raw);
+    if let Some(key) = crate::key::resolve_nsec(explicit_nsec, None)? {
+        return Ok(key.secret);
     }
-    if let Some(env_val) = env_nsec() {
-        if !env_val.trim().is_empty() {
-            return decode_secret_key(&env_val);
+    Err(crate::key::missing_key_error("--publish"))
+}
+
+/// Resolve (or interactively/headlessly provision) a signing key for `--publish` with CLI args.
+pub fn resolve_auto_archive_secret_key_with_args(
+    explicit_nsec: Option<&str>,
+    args: Option<&ParsedArgs>,
+    cmd_name: &str,
+) -> Result<[u8; 32], String> {
+    if let Some(a) = args {
+        if explicit_nsec.is_some() {
+            if let Some(key) =
+                crate::key::resolve_nsec(explicit_nsec, flag(a, "nsec-file").as_deref())?
+            {
+                return Ok(key.secret);
+            }
         }
+        return crate::key::require_signing_key(a, cmd_name, true).map(|k| k.secret);
     }
-    let cfg_path = default_config_path(None);
-    let nkey_path = cfg_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("nkey");
-    if let Ok(raw) = std::fs::read_to_string(&nkey_path) {
-        if let Ok(sk) = decode_secret_key(&raw) {
-            return Ok(sk);
-        }
-    }
-    Err("--publish requires a Nostr key (--nsec nsec1..., NF_NSEC env, or generate one in `nf ui`)".to_string())
+    resolve_auto_archive_secret_key(explicit_nsec)
 }
 
 fn walk_regular_files_sorted(

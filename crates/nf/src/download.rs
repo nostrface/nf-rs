@@ -245,15 +245,22 @@ pub fn run_download_with_opts(
         }
     };
 
-    if extra.publish {
+    let resolved_publish_nsec = if extra.publish {
         if input.slice.is_some() {
             return Err(
                 "pull: --publish cannot be combined with --slice (full repository required to publish kind:2003 torrent)"
                     .into(),
             );
         }
-        crate::hf_fallback::resolve_auto_archive_secret_key(extra.nsec.as_deref())?;
-    }
+        let sk = crate::hf_fallback::resolve_auto_archive_secret_key_with_args(
+            extra.nsec.as_deref(),
+            extra.args,
+            "pull: --publish",
+        )?;
+        Some(crate::bech32::encode_nsec(&sk))
+    } else {
+        None
+    };
 
     let mut from_upstream_hf = false;
     let mut hf_imp: Option<nf_core::hf::HfImport> = None;
@@ -699,7 +706,7 @@ pub fn run_download_with_opts(
                 &input.trackers,
                 input.no_default_trackers,
                 extra.publish,
-                extra.nsec.as_deref(),
+                resolved_publish_nsec.as_deref().or(extra.nsec.as_deref()),
                 transport,
             ) {
                 Ok((tor, tor_path, ev_opt, pub_opt)) => {

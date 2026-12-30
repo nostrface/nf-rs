@@ -256,6 +256,9 @@ fn seed_hf_cache_would_seed_and_would_publish_dry_run() {
 #[test]
 fn seed_hf_cache_publish_requires_nsec() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("NF_NSEC");
+    std::env::remove_var("OW_NSEC");
+    std::env::set_var("NF_NO_SAVED_KEY", "1");
     let fx = cache_fixture("delta", "revAAA", 40_000);
     let t = MockTransport::with_models(vec![]);
     let (code, out) = run(
@@ -268,6 +271,7 @@ fn seed_hf_cache_publish_requires_nsec() {
         ],
         &t,
     );
+    std::env::remove_var("NF_NO_SAVED_KEY");
     assert_eq!(code, 1, "publish without nsec must exit 1:\n{out}");
     assert!(
         out.contains("seed-hf-cache: --publish requires --nsec"),

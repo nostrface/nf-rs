@@ -10,8 +10,7 @@ use crate::args::{flag, flag_all, has_flag, has_flag_entry, parse_args, relay_li
 use crate::relay::{PoolTransport, RelayTransport};
 use crate::usage::{command_help, usage};
 use crate::util::{
-    duration_flag, engine_options, env_nsec, env_relays, seed_policy, trusted_authors,
-    write_json_compact,
+    duration_flag, engine_options, env_relays, seed_policy, trusted_authors, write_json_compact,
 };
 
 #[derive(Debug)]
@@ -97,6 +96,8 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             crate::util::write_json_pretty(out, &res);
             Ok(0)
         }
+        "login" => crate::key::run_login(&args, out),
+        "key" => crate::key::run_key(&args, out),
         "claim" => crate::claim::run_claim(&args, out),
         "profile" => crate::profile::run_profile(&args, transport, out),
         "publish" => crate::publish::run_publish(&args, transport, out),
@@ -306,13 +307,28 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             }
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
+            let publish = has_flag(&args, "publish");
+            let dry_run = has_flag(&args, "dry-run");
+            let nsec = if publish && !dry_run {
+                Some(
+                    crate::key::require_signing_key(&args, "seed-hf-cache: --publish", true)?
+                        .nsec,
+                )
+            } else {
+                crate::key::resolve_nsec(
+                    flag(&args, "nsec").as_deref(),
+                    flag(&args, "nsec-file").as_deref(),
+                )
+                .map_err(|e| format!("seed-hf-cache: {e}"))?
+                .map(|k| k.nsec)
+            };
             crate::seed_hf_cache::run_seed_hf_cache(
                 &crate::seed_hf_cache::SeedHfCacheInput {
                     cache_dir,
                     relays: effective,
-                    publish: has_flag(&args, "publish"),
-                    nsec: flag(&args, "nsec").or_else(env_nsec),
-                    dry_run: has_flag(&args, "dry-run"),
+                    publish,
+                    nsec,
+                    dry_run,
                     filter: flag(&args, "filter"),
                     model_type: type_flag,
                     limit: flag(&args, "limit").and_then(|l| l.parse::<u64>().ok()),
@@ -466,10 +482,11 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                 return Err("scrape: usage: ow scrape <org/name> | --all".into());
             }
             let publish = has_flag(&args, "publish");
-            let nsec = flag(&args, "nsec").or_else(env_nsec);
-            if publish && nsec.is_none() {
-                return Err("scrape: --publish requires --nsec nsec1... or NF_NSEC env".into());
-            }
+            let nsec = if publish {
+                Some(crate::key::require_signing_key(&args, "scrape: --publish", true)?.nsec)
+            } else {
+                None
+            };
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
             crate::scrape::run_scrape(
@@ -529,6 +546,17 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
             }
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
+            let dry_run = has_flag(&args, "dry-run");
+            let nsec = if !dry_run {
+                let cmd_label = if source == Some("6529") {
+                    "import 6529"
+                } else {
+                    "import"
+                };
+                Some(crate::key::require_signing_key(&args, cmd_label, true)?.nsec)
+            } else {
+                None
+            };
             crate::import::run_import(
                 &crate::import::ImportInput {
                     source: source.unwrap_or("openface").to_string(),
@@ -539,12 +567,12 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                     with_health: has_flag(&args, "with-health"),
                     scrape: has_flag(&args, "scrape"),
                     scrape_timeout_ms: duration_flag(&args, "timeout")?,
-                    dry_run: has_flag(&args, "dry-run"),
+                    dry_run,
                     force: has_flag(&args, "force"),
                     file: flag(&args, "file"),
                     url: flag(&args, "url"),
                     relays: effective,
-                    nsec: flag(&args, "nsec").or_else(env_nsec),
+                    nsec,
                 },
                 transport,
                 out,
@@ -559,38 +587,28 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                 Some(m) => m.clone(),
                 None => return Err(usage().into()),
             };
-            let nsec = match flag(&args, "nsec").or_else(env_nsec) {
-                Some(n) => n,
-                None => return Err("comment: --nsec nsec1... or NF_NSEC env is required".into()),
-            };
+            let key = crate::key::require_signing_key(&args, "comment", true)?;
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
-            crate::social::run_comment(&model_id, &effective, &nsec, flag(&args, "content").as_deref(), transport, out)
+            crate::social::run_comment(&model_id, &effective, &key.nsec, flag(&args, "content").as_deref(), transport, out)
         }
         "seed-status" => {
             let model_id = match args.positional.first() {
                 Some(m) => m.clone(),
                 None => return Err(usage().into()),
             };
-            let nsec = match flag(&args, "nsec").or_else(env_nsec) {
-                Some(n) => n,
-                None => return Err("seed-status: --nsec nsec1... or NF_NSEC env is required".into()),
-            };
+            let key = crate::key::require_signing_key(&args, "seed-status", true)?;
             let seeding = flag(&args, "seeding").as_deref() != Some("false")
                 && !has_flag_entry(&args, "no-seeding");
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
             let slices = flag_all(&args, "slice");
-            crate::social::run_seed_status(&model_id, &effective, &nsec, seeding, &slices, flag(&args, "content").as_deref(), transport, out)
+            crate::social::run_seed_status(&model_id, &effective, &key.nsec, seeding, &slices, flag(&args, "content").as_deref(), transport, out)
         }
         "report" => {
             let model_id = match args.positional.first() {
                 Some(m) => m.clone(),
                 None => return Err(usage().into()),
-            };
-            let nsec = match flag(&args, "nsec").or_else(env_nsec) {
-                Some(n) => n,
-                None => return Err("report: --nsec nsec1... or NF_NSEC env is required".into()),
             };
             let report_type = flag(&args, "type").unwrap_or_default();
             let valid = ["spam", "scam", "mislabeled", "malware", "other"];
@@ -601,9 +619,10 @@ pub fn dispatch(argv: &[String], transport: &dyn RelayTransport, out: &mut dyn W
                 )
                 .into());
             }
+            let key = crate::key::require_signing_key(&args, "report", true)?;
             let relays = relay_list(&args);
             let effective = if !relays.is_empty() { relays } else { env_relays() };
-            crate::social::run_report(&model_id, &effective, &nsec, &report_type, flag(&args, "content").as_deref(), transport, out)
+            crate::social::run_report(&model_id, &effective, &key.nsec, &report_type, flag(&args, "content").as_deref(), transport, out)
         }
         "torznab" => {
             let port: i64 = flag(&args, "port")

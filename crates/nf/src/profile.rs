@@ -10,11 +10,11 @@ use nf_core::event::{finalize_event, pubkey_from_secret, Event, EventTemplate};
 use serde_json::{json, Map, Value};
 
 use crate::args::{flag, has_flag, relay_list, ParsedArgs};
-use crate::bech32::{decode_secret_key, encode_npub};
+use crate::bech32::encode_npub;
 use crate::claim::{load_or_create_publisher_key, resolve_publisher_key_path};
 use crate::cli::{now_secs, Res};
 use crate::relay::{PublishJson, RelayTransport};
-use crate::util::{env_nsec, env_relays, write_json_pretty};
+use crate::util::{env_relays, write_json_pretty};
 
 pub const PROFILE_KIND: u32 = 0;
 pub const PAYTO_KIND: u32 = 10133;
@@ -338,14 +338,13 @@ fn map_nonempty_str(map: &Map<String, Value>, key: &str) -> Option<String> {
 }
 
 fn resolve_signing_key(args: &ParsedArgs) -> Res<([u8; 32], Option<PathBuf>, Option<bool>)> {
-    let explicit_nsec = flag(args, "nsec")
-        .or_else(env_nsec)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    if let Some(raw) = explicit_nsec {
-        let sk = decode_secret_key(&raw).map_err(|e| format!("profile: {e}"))?;
-        return Ok((sk, None, None));
+    if let Some(key) = crate::key::resolve_explicit_or_env_nsec(
+        flag(args, "nsec").as_deref(),
+        flag(args, "nsec-file").as_deref(),
+    )
+    .map_err(|e| format!("profile: {e}"))?
+    {
+        return Ok((key.secret, key.path, None));
     }
 
     let key_path = resolve_publisher_key_path(flag(args, "key-file").as_deref())?;

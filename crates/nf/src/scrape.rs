@@ -108,8 +108,10 @@ pub fn run_scrape(
     // self-reported `seeders` tags as `kind:2005` `source=tracker-scrape`
     // telemetry.
     if input.publish {
-        if input.nsec.is_none() {
-            return Err("scrape: --publish requires --nsec nsec1... or NF_NSEC env".into());
+        let resolved = crate::key::resolve_nsec(input.nsec.as_deref(), None)
+            .map_err(|e| format!("scrape: {e}"))?;
+        if resolved.is_none() {
+            return Err(crate::key::missing_key_error("scrape: --publish").into());
         }
         return Err(
             "scrape: --publish refused — live BitTorrent tracker scraping is not implemented in this build; refusing to sign unverified kind-2003 seeders tags as kind-2005 tracker-scrape telemetry"

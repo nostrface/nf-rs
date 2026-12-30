@@ -166,7 +166,7 @@ fn per_command_help_exits_zero() {
         "pull", "download", "run", "ui", "serve", "hf-proxy",
         "pledge", "auto-seed", "seed", "cross-seed", "seed-hf-cache", "seed-status",
         "search", "info", "revisions", "verify",
-        "publish", "claim", "patch", "comment", "report",
+        "publish", "login", "key", "claim", "patch", "comment", "report",
         "import", "scrape", "hf-import", "torznab", "upgrade", "update", "version",
     ];
     for cmd in cmds {

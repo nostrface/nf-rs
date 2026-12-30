@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::bech32::decode_secret_key;
 use crate::cli::Res;
 use crate::relay::RelayTransport;
 use crate::util::write_json_pretty;
@@ -46,12 +45,8 @@ pub fn run_publish(
     };
     let dataset_flag = crate::args::has_flag(args, "dataset");
 
-    let nsec = crate::args::flag(args, "nsec").or_else(crate::util::env_nsec);
-    let nsec = match nsec {
-        Some(n) => n,
-        None => return Err("publish: --nsec nsec1... or NF_NSEC env is required".into()),
-    };
-    let secret = decode_secret_key(&nsec).map_err(|e| format!("publish: {e}"))?;
+    let key = crate::key::require_signing_key(args, "publish", true)?;
+    let secret = key.secret;
 
     let path = Path::new(&dir);
     if !path.exists() {

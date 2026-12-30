@@ -408,13 +408,17 @@ fn scrape_publish_fails_closed_without_live_tracker_scrape() {
 
 #[test]
 fn scrape_publish_without_nsec_exit1() {
-    // existing exit-1 behaviour must be kept
+    // existing exit-1 behaviour must be kept when saved key fallback is disabled
+    std::env::remove_var("NF_NSEC");
+    std::env::remove_var("OW_NSEC");
+    std::env::set_var("NF_NO_SAVED_KEY", "1");
     let event = make_model_event_with_content("org/nsec-model", b"x", None);
     let t = MockTransport::with_models(vec![event]);
     let (code, out) = run(
         &["scrape", "--all", "--relays", "ws://relay.example", "--publish"],
         &t,
     );
+    std::env::remove_var("NF_NO_SAVED_KEY");
     assert_eq!(code, 1);
     assert!(out.contains("--publish requires --nsec"), "out: {out}");
 }

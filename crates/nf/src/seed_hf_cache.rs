@@ -313,12 +313,15 @@ pub fn run_seed_hf_cache(
         _ => default_cache_dir(),
     };
 
-    // --publish without --nsec (and not dry-run) → error (seed-hf-cache.ts:244-246)
-    if input.publish && !input.dry_run && input.nsec.is_none() {
-        return Err(
-            "seed-hf-cache: --publish requires --nsec nsec1... or NF_NSEC env".into(),
-        );
-    }
+    // --publish without key (and not dry-run) → error (seed-hf-cache.ts:244-246)
+    let resolved_publish_key = if input.publish && !input.dry_run {
+        let k = crate::key::resolve_nsec(input.nsec.as_deref(), None)
+            .map_err(|e| format!("seed-hf-cache: {e}"))?
+            .ok_or_else(|| crate::key::missing_key_error("seed-hf-cache: --publish"))?;
+        Some(k)
+    } else {
+        None
+    };
 
     let snapshots = scan_hf_cache(
         &Path::new(&cache_dir),
@@ -506,8 +509,10 @@ pub fn run_seed_hf_cache(
                 ..Default::default()
             },
         )?;
-        let nsec = input.nsec.clone().unwrap_or_default();
-        let secret = crate::bech32::decode_secret_key(&nsec)?;
+        let secret = resolved_publish_key
+            .as_ref()
+            .ok_or_else(|| crate::key::missing_key_error("seed-hf-cache: --publish"))?
+            .secret;
         let is_dataset = snap.model_type == "dataset";
         let prefix = if is_dataset {
             format!("datasets/{}", snap.model_id)

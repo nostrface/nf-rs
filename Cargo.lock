@@ -2161,6 +2161,7 @@ dependencies = [
  "librqbit",
  "nf-core",
  "nf-relay",
+ "ring",
  "serde",
  "serde_json",
  "sha1",
