@@ -112,6 +112,7 @@ struct ArchiveSummary {
     pubkey: String,
     event_id: String,
     hashes_published: bool,
+    has_pickle: bool,
     files_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     ipfs_cids: Option<Vec<String>>,
@@ -146,6 +147,22 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// True if `path` is a Python pickle or pickle-backed PyTorch/checkpoint binary
+/// (`.pkl`, `.pickle`, `.pt`, `.pth`, `.ckpt`, `.joblib`, `.dill`, `.bin`,
+/// optionally compressed with `.gz` / `.bz2` / `.xz` / `.zst` / `.lz4`).
+pub fn is_pickle_file_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    let stripped = [".gz", ".bz2", ".xz", ".zst", ".lz4"]
+        .iter()
+        .find_map(|ext| lower.strip_suffix(ext))
+        .unwrap_or(lower.as_str());
+    [
+        ".pkl", ".pickle", ".pt", ".pth", ".ckpt", ".joblib", ".dill", ".bin",
+    ]
+    .iter()
+    .any(|ext| stripped.ends_with(ext))
 }
 
 struct LiveHealth {
@@ -361,6 +378,13 @@ pub fn build_views_from_store(
             trending_by_hash.insert(h.clone(), trending_score);
         }
         let hashes_published = !m.files.is_empty() && m.files.iter().all(|f| f.sha256.is_some());
+        let has_pickle = m.files.iter().any(|f| is_pickle_file_path(&f.name))
+            || m.formats.iter().any(|fmt| {
+                matches!(
+                    fmt.to_ascii_lowercase().as_str(),
+                    "pickle" | "pytorch" | "ckpt" | "bin"
+                )
+            });
         if m.model_type == ModelType::Dataset {
             datasets_count += 1;
         } else {
@@ -402,6 +426,7 @@ pub fn build_views_from_store(
             pubkey: ev.pubkey,
             event_id: ev.id,
             hashes_published,
+            has_pickle,
             files_count: m.files.len(),
             ipfs_cids: if m.ipfs_cids.is_empty() {
                 None
@@ -912,5 +937,27 @@ impl ViewsCache {
         let mut guard = self.snapshot_cache.lock().unwrap();
         *guard = Some((Instant::now(), built.clone()));
         built
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pickle_file_path;
+
+    #[test]
+    fn detects_pickle_and_compressed_pickle_filenames() {
+        assert!(is_pickle_file_path("bios_dev.pkl"));
+        assert!(is_pickle_file_path("data/train.pickle"));
+        assert!(is_pickle_file_path("pytorch_model-00001-of-00002.bin"));
+        assert!(is_pickle_file_path("frontend/assets/en_pos.bin.gz"));
+        assert!(is_pickle_file_path("weights/model.ckpt.zst"));
+        assert!(is_pickle_file_path("adapter.pt"));
+        assert!(is_pickle_file_path("checkpoint.pth"));
+        assert!(is_pickle_file_path("clf.joblib"));
+        assert!(is_pickle_file_path("state.dill"));
+        assert!(!is_pickle_file_path("model-00001-of-00004.safetensors"));
+        assert!(!is_pickle_file_path("Qwen4-35B-Q4_K_M.gguf"));
+        assert!(!is_pickle_file_path("edit/directions.npz"));
+        assert!(!is_pickle_file_path("data/train-00000.parquet"));
     }
 }
