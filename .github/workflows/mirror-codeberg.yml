@@ -39,5 +39,9 @@ jobs:
           CODEBERG_REPO: ${{ secrets.CODEBERG_REPO }}
         run: |
           git remote add codeberg "https://x-access-token:${CODEBERG_TOKEN}@codeberg.org/${CODEBERG_REPO}.git"
-          git push --force codeberg "refs/heads/main:refs/heads/main"
+          if git show-ref --verify --quiet refs/heads/main; then
+            git push --force codeberg "refs/heads/main:refs/heads/main"
+          elif git show-ref --verify --quiet refs/remotes/origin/main; then
+            git push --force codeberg "refs/remotes/origin/main:refs/heads/main"
+          fi
           git push --force codeberg --tags

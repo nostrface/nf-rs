@@ -477,24 +477,43 @@ fn parse_stats_entry(v: &Value) -> Option<StatsArchiveEntry> {
     })
 }
 
-/// tierOf (pledge.ts:212-218).
-fn tier_of(a: &StatsArchiveEntry) -> u8 {
-    if a.seeders >= 1 && a.seeders <= 2 {
+/// tierOf (pledge.ts): evaluates swarm rescue tier using effective revision seeders.
+fn tier_of_seeders(seeders: i64, leechers: i64) -> u8 {
+    if (1..=2).contains(&seeders) {
         0 // active endangered swarm (highest rescue priority)
-    } else if a.seeders == 0 && a.leechers >= 2 {
+    } else if seeders == 0 && leechers >= 2 {
         1 // dead swarm with active waiting leechers
-    } else if a.seeders == 0 {
+    } else if seeders == 0 {
         2 // webseed-only archive awaiting first P2P seeder
-    } else if a.seeders <= 5 {
+    } else if seeders <= 5 {
         3 // vulnerable swarm
     } else {
         4
     }
 }
 
-/// pickPledgeModels (pledge.ts:188-234): filter, dedupe by lowercase
-/// infoHash, tier-sort with leechers-desc/seeders-asc/size-asc tie-break,
-/// greedily pick within `budget_bytes`.
+fn rev_group_of(a: &StatsArchiveEntry) -> String {
+    let kind = if a.model_type.as_deref() == Some("dataset") {
+        "dataset"
+    } else {
+        "model"
+    };
+    let id = a.model_id.trim().to_ascii_lowercase();
+    let rev = a
+        .revision
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !rev.is_empty() && rev != "main" && rev != "master" {
+        format!("{kind}:{id}@{rev}")
+    } else {
+        format!("{kind}:{id}#{}", a.info_hash_hex.trim().to_ascii_lowercase())
+    }
+}
+
+/// pickPledgeModels (pledge.ts): filter, dedupe by `(type, modelId, revision)`
+/// using max revision seeders (avoiding false-rare rescue when a sibling packing
+/// of the same commit already has healthy seeders), tier-sort, and greedily pick.
 pub fn pick_pledge_models(
     archives: &[StatsArchiveEntry],
     budget_bytes: u64,
@@ -503,8 +522,32 @@ pub fn pick_pledge_models(
     if budget_bytes == 0 {
         return (Vec::new(), 0);
     }
-    let mut seen: Vec<String> = Vec::new();
-    let mut eligible: Vec<StatsArchiveEntry> = Vec::new();
+    let mut revision_seeders: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    let mut seeded_revisions: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for a in archives {
+        if a.model_id.is_empty() || a.info_hash_hex.is_empty() {
+            continue;
+        }
+        let rev_key = rev_group_of(a);
+        let s = a.seeders.max(0);
+        let entry = revision_seeders.entry(rev_key.clone()).or_insert(0);
+        if s > *entry {
+            *entry = s;
+        }
+        let mid_lower = a.model_id.to_ascii_lowercase();
+        let hash_lower = a.info_hash_hex.to_ascii_lowercase();
+        if already_seeded_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&mid_lower) || id.eq_ignore_ascii_case(&hash_lower))
+        {
+            seeded_revisions.insert(rev_key);
+        }
+    }
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut best_by_rev: Vec<(String, StatsArchiveEntry)> = Vec::new();
     for a in archives {
         if a.model_id.is_empty() || a.info_hash_hex.is_empty() {
             continue;
@@ -518,25 +561,41 @@ pub fn pick_pledge_models(
         if a.total_size > budget_bytes {
             continue;
         }
-        let key = a.info_hash_hex.to_lowercase();
-        if seen.iter().any(|s| *s == key) {
+        let key = a.info_hash_hex.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
             continue;
         }
-        seen.push(key.clone());
-        let mid_lower = a.model_id.to_lowercase();
-        if already_seeded_ids
-            .iter()
-            .any(|id| id.to_lowercase() == mid_lower || id.to_lowercase() == key)
+        let rev_key = rev_group_of(a);
+        let mid_lower = a.model_id.to_ascii_lowercase();
+        if seeded_revisions.contains(&rev_key)
+            || already_seeded_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&mid_lower) || id.eq_ignore_ascii_case(&key))
         {
             continue;
         }
-        eligible.push(a.clone());
+        if let Some(pos) = best_by_rev.iter().position(|(rk, _)| *rk == rev_key) {
+            if a.seeders > best_by_rev[pos].1.seeders {
+                best_by_rev[pos].1 = a.clone();
+            }
+        } else {
+            best_by_rev.push((rev_key, a.clone()));
+        }
     }
+    let mut eligible: Vec<StatsArchiveEntry> = best_by_rev.into_iter().map(|(_, a)| a).collect();
+    let eff_seeders = |a: &StatsArchiveEntry| -> i64 {
+        revision_seeders
+            .get(&rev_group_of(a))
+            .copied()
+            .unwrap_or(a.seeders)
+            .max(a.seeders)
+    };
     eligible.sort_by(|a, b| {
-        let (ta, tb) = (tier_of(a), tier_of(b));
+        let (sa, sb) = (eff_seeders(a), eff_seeders(b));
+        let (ta, tb) = (tier_of_seeders(sa, a.leechers), tier_of_seeders(sb, b.leechers));
         ta.cmp(&tb)
             .then_with(|| b.leechers.cmp(&a.leechers))
-            .then_with(|| a.seeders.cmp(&b.seeders))
+            .then_with(|| sa.cmp(&sb))
             .then_with(|| a.total_size.cmp(&b.total_size))
     });
     let mut picked: Vec<StatsArchiveEntry> = Vec::new();
